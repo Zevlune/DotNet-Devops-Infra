@@ -1,0 +1,46 @@
+name: Build coverage base image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Docker image tag (for example, 10.0-v1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate image tag
+        env:
+          IMAGE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo 'Invalid Docker tag: use 1–128 letters, digits, underscores, periods or hyphens; start with a letter, digit or underscore.' >&2
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: '18790997531'
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push base image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./dockerimage/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: 18790997531/dotnet-runtime-coverage:${{ inputs.tag }}

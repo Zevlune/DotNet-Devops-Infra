@@ -1,0 +1,25 @@
+name: coverage-sample
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-dotnet-runtime-coverage:10.0-coverage}
+    image: coverage-sample-api:10.0-coverage
+    ports:
+      - "${APP_PORT:-5080}:8080"
+      - "127.0.0.1:6200:6200"
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      DOTNET_COVERAGE_ENABLED: "${DOTNET_COVERAGE_ENABLED:-1}"
+      DOTNET_COVERAGE_DIR: "/coverage"
+      DOTNET_COVERAGE_OUTPUT: "/coverage/coverage.cobertura.xml"
+      DOTNET_COVERAGE_INCLUDE_FILES: "/app/CoverageSample.Api.dll"
+      COVERAGE_SIDECAR_ENABLED: "${COVERAGE_SIDECAR_ENABLED:-1}"
+      SERVICEUK: "${SERVICEUK:-coverage-sample}"
+      ENV: "${ENV:-demo}"
+    volumes:
+      - ./coverage:/coverage
+    stop_grace_period: 30s

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="0.8" branch-rate="0" version="1.0" timestamp="1792300000">
+  <sources>
+    <source>/workspace/repo</source>
+  </sources>
+  <packages>
+    <package name="CoverageSample.Api" line-rate="0.8" branch-rate="0">
+      <classes>
+        <class name="CoverageSample.Api.GreetingService" filename="C:\agent\_work\1\s\demo\coverage-sample\src\CoverageSample.Api\GreetingService.cs">
+          <lines>
+            <line number="7" hits="4" />
+            <line number="8" hits="3" />
+            <line number="9" hits="0" />
+            <line number="10" hits="2" />
+          </lines>
+        </class>
+        <class name="CoverageSample.Api.HealthText" filename="/src/demo/coverage-sample/src/CoverageSample.Api/HealthText.cs">
+          <lines>
+            <line number="5" hits="0" />
+          </lines>
+        </class>
+        <class name="CoverageSample.Api.Other" filename="/app/demo/coverage-sample/src/CoverageSample.Api/Other.cs">
+          <lines>
+            <line number="1" hits="1" />
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>

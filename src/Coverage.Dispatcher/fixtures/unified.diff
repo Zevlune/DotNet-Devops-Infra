@@ -1,0 +1,25 @@
+diff --git a/demo/coverage-sample/src/CoverageSample.Api/GreetingService.cs b/demo/coverage-sample/src/CoverageSample.Api/GreetingService.cs
+index 1111111..2222222 100644
+--- a/demo/coverage-sample/src/CoverageSample.Api/GreetingService.cs
++++ b/demo/coverage-sample/src/CoverageSample.Api/GreetingService.cs
+@@ -5,5 +5,7 @@ public sealed class GreetingService
+     public string Greet(string? name)
+     {
+         var normalizedName = NormalizeName(name);
+-        return $"Hello, {normalizedName}!";
++        var greeting = $"Hello, {normalizedName}!";
++        var suffix = greeting.EndsWith('!') ? string.Empty : "!";
++        return greeting + suffix;
+     }
+diff --git a/demo/coverage-sample/src/CoverageSample.Api/HealthText.cs b/demo/coverage-sample/src/CoverageSample.Api/HealthText.cs
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/demo/coverage-sample/src/CoverageSample.Api/HealthText.cs
+@@ -0,0 +1,6 @@
++namespace CoverageSample.Api;
++
++public static class HealthText
++{
++    public static string Current => "ok";
++}

@@ -1,0 +1,8 @@
+**/bin
+**/obj
+**/TestResults
+coverage
+.git
+.gitignore
+README.md
+scripts

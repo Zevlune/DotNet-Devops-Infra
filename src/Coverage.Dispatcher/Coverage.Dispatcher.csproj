@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Coverage.Dispatcher</RootNamespace>
+    <AssemblyName>Coverage.Dispatcher</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Coverage.Dispatcher.Application/Coverage.Dispatcher.Application.csproj" />
+    <ProjectReference Include="../Coverage.Dispatcher.Adapters/Coverage.Dispatcher.Adapters.csproj" />
+    <ProjectReference Include="../Coverage.Dispatcher.Infrastructure/Coverage.Dispatcher.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

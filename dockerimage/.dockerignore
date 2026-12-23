@@ -1,0 +1,8 @@
+**/bin/
+**/obj/
+**/TestResults/
+**/CodeCoverage/
+.git/
+.vs/
+.idea/
+
