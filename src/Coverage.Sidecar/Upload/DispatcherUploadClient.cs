@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 
 namespace Coverage.Sidecar;
@@ -11,7 +12,12 @@ public sealed class DispatcherUploadClient(
         MultipartFormDataContent form,
         CancellationToken cancellationToken)
     {
+        var destination = uri.Authority;
+        logger.LogInformation("Uploading snapshot. Destination={Destination}", destination);
+        var elapsed = Stopwatch.StartNew();
         using var response = await clients.CreateClient("upload").PostAsync(uri, form, cancellationToken);
+        logger.LogInformation("Upload response. Destination={Destination} StatusCode={StatusCode} ElapsedMs={ElapsedMs}",
+            destination, (int)response.StatusCode, elapsed.ElapsedMilliseconds);
         response.EnsureSuccessStatusCode();
         string? runId = null;
         if (string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))

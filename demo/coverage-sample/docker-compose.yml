@@ -18,6 +18,7 @@ services:
       DOTNET_COVERAGE_OUTPUT: "/coverage/coverage.cobertura.xml"
       DOTNET_COVERAGE_INCLUDE_FILES: "/app/CoverageSample.Api.dll"
       COVERAGE_SIDECAR_ENABLED: "${COVERAGE_SIDECAR_ENABLED:-1}"
+      COVERAGE_SIDECAR_LOG_PATH: "${COVERAGE_SIDECAR_LOG_PATH:-/coverage/logs/coverage-sidecar-.log}"
       COVERAGE_UPLOAD_URL: "${COVERAGE_UPLOAD_URL:-}"
       COVERAGE_BUILD_SHA: "${COVERAGE_BUILD_SHA:-}"
       SERVICEUK: "${SERVICEUK:-coverage-sample}"
