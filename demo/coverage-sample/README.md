@@ -25,10 +25,12 @@ curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:5080/health
 python3 demo/coverage-sample/scripts/upload-snapshot.py REQ-123
 ```
 
-脚本调用示例业务、触发 Sidecar、查询 Dispatcher，并检查下载的 XML。想单独触发上传时可直接执行以下请求。
+脚本调用示例业务、触发 Sidecar、查询 Dispatcher，并检查下载的 XML。它还会输出 Sidecar 返回的 `X-Trace-Id`，可用于[定位一次请求的日志](../../src/Coverage.Sidecar/README.md#查看日志)。在仓库根目录运行 `tail -F demo/coverage-sample/coverage/logs/coverage-sidecar-*.log` 可实时查看文件，或运行 `docker compose -f docker-compose.upload.yml logs -f api` 查看容器控制台。
+
+也可以单独触发上传并查看响应头。
 
 ```bash
-curl -fsS http://127.0.0.1:6200/coverage \
+curl -isS http://127.0.0.1:6200/coverage \
   -H 'Content-Type: application/json' \
   -d '{"serviceUk":"coverage-sample","env":"demo","reportType":"incremental","issueKey":"REQ-123"}'
 ```

@@ -1,13 +1,13 @@
 # Coverage Sidecar
 
-这个项目是一个只依赖 ASP.NET Core 和 .NET 基础类库的 sidecar。它已打包进覆盖率基础镜像，与业务应用运行在同一容器，提供 `POST /coverage`：
+Sidecar 基于 ASP.NET Core，已打包进覆盖率基础镜像，与业务应用运行在同一容器。调用 `POST /coverage` 后依次执行以下操作。
 
 1. `dotnet-coverage snapshot`；
 2. 校验生成的是 Cobertura XML；
 3. 使用 `multipart/form-data` 上传快照；
 4. 上传成功后删除本地快照，失败时保留文件以便排查。
 
-项目没有引用 Serilog、第三方 HTTP 客户端或其他业务类库。
+项目使用 `Luck.Framework` 和 `Luck.Logging.Serilog`，版本由仓库根目录的 [Directory.Packages.props](../../Directory.Packages.props) 统一管理。
 
 代码按职责拆分在同一个 Sidecar 项目中：
 
@@ -21,11 +21,34 @@
 | 环境变量 | 必填 | 说明 |
 | --- | --- | --- |
 | `COVERAGE_SIDECAR_ENABLED` | 否 | 默认 `1`；设为 `0` 不启动 sidecar。关闭覆盖率时也不会启动 sidecar。 |
+| `COVERAGE_SIDECAR_LOG_PATH` | 否 | 日志文件模板，包含文件名。基础镜像默认 `/coverage/logs/coverage-sidecar-.log`。 |
 | `COVERAGE_UPLOAD_URL` | 否 | 配置后作为默认且唯一允许的上传地址，调用方可省略 `uploadUrl`；未配置时请求必须提供完整上传地址。 |
 | `COVERAGE_BUILD_SHA` | 否 | 非空时优先作为上传的 `buildSha`；与请求中的非空 `buildSha` 冲突（忽略大小写比较）时拒绝请求。 |
 
 Sidecar 固定监听 `0.0.0.0:6200`，不通过环境变量配置监听 IP 或端口。
 快照文件固定写入 `/coverage/snapshots`，不通过环境变量配置目录。整个快照及上传操作的超时时间通过请求字段 `timeoutSeconds` 传入，默认 120 秒。
+
+## 查看日志
+
+日志同时输出到业务容器的控制台和文件。基础镜像中，日志按容器日期生成 `/coverage/logs/coverage-sidecar-YYYYMMDD.log`。单文件达到 100 MiB 后滚动，默认保留最近 30 个文件。直接用 dotnet 运行时，默认写到 Sidecar DLL 旁的 `logs/` 目录。日志级别和保留策略见 [appsettings.json](appsettings.json)。
+
+运行本地上传联调后，可在仓库根目录查看日志。
+
+```bash
+tail -F demo/coverage-sample/coverage/logs/coverage-sidecar-*.log
+docker compose -f docker-compose.upload.yml logs -f api
+```
+
+调用 `POST /coverage` 时用 `curl -i` 查看响应头，或运行 `upload-snapshot.py` 查看输出。复制 `X-Trace-Id`，搜索同一次请求的采集、校验、上传和清理记录。
+
+```bash
+grep -F '替换成响应中的追踪 ID' demo/coverage-sample/coverage/logs/coverage-sidecar-*.log
+```
+
+- 返回 400 时查看 `Snapshot request rejected`，检查请求参数。409 表示另一个快照正在执行。
+- 返回 502 时查看 `Stage` 和异常信息。`prepare` 表示准备目录，`snapshot` 表示调用采集工具，`validate-xml` 表示检查文件，`upload` 表示上传和读取回执，`cleanup` 表示清理。上传时可用 `Upload response` 区分接收端返回的状态码和 Sidecar 的 502。
+- `RetainedPath` 记录失败时仍存在的 XML 在容器内的路径，`(none)` 表示没有可用文件。成功时按 `RunId` 查找 Dispatcher 上的报告。
+- 找不到文件时先检查容器控制台的启动记录和目录写权限。日志目录无法创建时，Sidecar 会向标准错误输出原因并继续使用控制台。挂载 `/coverage` 后，宿主机目录需要允许容器运行用户写入。
 
 ## 接口
 

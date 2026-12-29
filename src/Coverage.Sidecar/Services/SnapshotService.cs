@@ -50,8 +50,14 @@ public sealed class SnapshotService(
         }
 
         string? path = null;
+        var elapsed = Stopwatch.StartNew();
+        var stage = "prepare";
         try
         {
+            logger.LogInformation(
+                "Snapshot requested. ServiceUk={ServiceUk} Env={Env} IssueKey={IssueKey} ReportType={ReportType} BuildSha={BuildSha} TimeoutSeconds={TimeoutSeconds}",
+                LogText.SingleLine(serviceUk), LogText.SingleLine(environment), LogText.SingleLine(issueKey),
+                reportType, buildSha, timeoutSeconds);
             var dir = "/coverage/snapshots";
             Directory.CreateDirectory(dir);
             var fileName = $"coverage-{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}.xml";
@@ -59,6 +65,9 @@ public sealed class SnapshotService(
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
 
+            stage = "snapshot";
+            logger.LogInformation("Starting dotnet-coverage snapshot. SessionId={SessionId} Path={Path}",
+                LogText.SingleLine(serviceUk), path);
             var start = new ProcessStartInfo("dotnet-coverage")
             {
                 UseShellExecute = false,
@@ -88,10 +97,12 @@ public sealed class SnapshotService(
             if (process.ExitCode != 0)
             {
                 throw new InvalidOperationException(
-                    $"dotnet-coverage exited with {process.ExitCode}: {await stderr} {await stdout}");
+                    $"dotnet-coverage exited with {process.ExitCode}: {LogText.SingleLine(await stderr, 2048)} {LogText.SingleLine(await stdout, 2048)}");
             }
 
-            if (!File.Exists(path) || new FileInfo(path).Length == 0)
+            stage = "validate-xml";
+            var file = new FileInfo(path);
+            if (!file.Exists || file.Length == 0)
             {
                 throw new InvalidOperationException("dotnet-coverage did not produce a snapshot.");
             }
@@ -106,6 +117,9 @@ public sealed class SnapshotService(
                 }
             }
 
+            logger.LogInformation("Cobertura snapshot ready. Path={Path} Bytes={Bytes} ElapsedMs={ElapsedMs}",
+                path, file.Length, elapsed.ElapsedMilliseconds);
+            stage = "upload";
             using var form = new MultipartFormDataContent();
             await using var stream = File.OpenRead(path);
             using var content = new StreamContent(stream);
@@ -126,10 +140,12 @@ public sealed class SnapshotService(
             }
 
             var runId = await uploadClient.UploadAsync(uri, form, timeout.Token);
+            stage = "cleanup";
             stream.Close();
             try
             {
                 File.Delete(path);
+                logger.LogInformation("Removed uploaded snapshot. Path={Path}", path);
             }
             catch (IOException ex)
             {
@@ -140,11 +156,17 @@ public sealed class SnapshotService(
                 logger.LogWarning(ex, "Could not remove uploaded snapshot {Path}", path);
             }
 
+            logger.LogInformation("Snapshot completed. RunId={RunId} ElapsedMs={ElapsedMs}",
+                LogText.SingleLine(runId), elapsed.ElapsedMilliseconds);
             return new SnapshotResponse(true, fileName, serviceUk, runId);
         }
-        catch
+        catch (Exception ex)
         {
-            if (path is not null && File.Exists(path)) logger.LogWarning("Snapshot retained at {Path}", path);
+            var canceled = ex is OperationCanceledException && cancellationToken.IsCancellationRequested;
+            var reason = canceled ? "canceled" : ex is OperationCanceledException ? "timed out" : "failed";
+            logger.Log(canceled ? LogLevel.Warning : LogLevel.Error, canceled ? null : ex,
+                "Snapshot {Reason}. Stage={Stage} ElapsedMs={ElapsedMs} RetainedPath={RetainedPath} ",
+                reason, stage, elapsed.ElapsedMilliseconds, File.Exists(path) ? path : "(none)");
             throw;
         }
         finally

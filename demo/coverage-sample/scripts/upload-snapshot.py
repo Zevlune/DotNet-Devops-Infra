@@ -27,10 +27,14 @@ def request(method, url, *, data=None, headers=None):
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
         with opener.open(req, timeout=TIMEOUT_SECONDS) as response:
+            if trace_id := response.headers.get("X-Trace-Id"):
+                print(f"X-Trace-Id: {trace_id}")
             return response.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read(500).decode("utf-8", "replace")
-        raise RuntimeError(f"{method} {url} failed: HTTP {exc.code}: {detail}") from None
+        trace_id = exc.headers.get("X-Trace-Id")
+        trace = f" X-Trace-Id={trace_id}" if trace_id else ""
+        raise RuntimeError(f"{method} {url} failed: HTTP {exc.code}{trace}: {detail}") from None
 
 
 def validate_cobertura(xml_bytes):

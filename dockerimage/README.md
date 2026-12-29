@@ -24,10 +24,17 @@ docker build \
 
 在 GitHub 仓库的 Settings → Secrets and variables → Actions 中添加 `DOCKERHUB_TOKEN`，值为有权推送到 `18790997531/dotnet-runtime-coverage` 的 Docker Hub 访问令牌。
 
-进入 Actions → **Build coverage base image** → **Run workflow**，选择要构建的分支并输入自定义 tag，例如 `10.0-v1`。工作流构建 `linux/amd64` 镜像，并推送为：
+进入 Actions → **Build coverage base image** → **Run workflow**，选择要构建的分支并输入版本标签。工作流仅接受以下两种格式。
+
+- 正式版使用 `主版本.次版本.修订号`，例如 `1.0.0`。
+- 预发版在正式版号后加小写 `-rc` 和从 1 开始的序号，例如 `1.0.0-rc1`、`1.0.0-rc2`。
+
+标签最长 128 个字符。版本号各段和预发序号都不能有多余的前导零，例如 `01.0.0` 和 `1.0.0-rc01` 会被拒绝。
+
+输入 `1.0.0` 后，工作流会构建并推送以下 `linux/amd64` 镜像。
 
 ```text
-18790997531/dotnet-runtime-coverage:10.0-v1
+18790997531/dotnet-runtime-coverage:1.0.0
 ```
 
 只推送输入的 tag；使用已有 tag 会更新该 tag 指向的镜像。
@@ -64,14 +71,14 @@ environment:
   DOTNET_COVERAGE_ENABLED: "0"
 ```
 
-每个业务容器应使用独立的 session ID 和输出目录。下面用 `SERVICEUK` 作为示例变量；业务项目可以使用自己的变量名：
+每个业务容器应使用独立的 session ID 和输出目录。建议把可写的持久卷挂到 `/coverage`，同时保存 Sidecar 日志和上传失败的 XML。默认日志为 `/coverage/logs/coverage-sidecar-YYYYMMDD.log`，可用 `COVERAGE_SIDECAR_LOG_PATH` 指定文件模板。升级已有容器时，先重建基础镜像，再重建并部署业务镜像。详见 [Sidecar 日志排查](../src/Coverage.Sidecar/README.md#查看日志)。
 
 ```yaml
 environment:
   SERVICEUK: nexusauth-sso
-  DOTNET_COVERAGE_DIR: /coverage/sso
+  DOTNET_COVERAGE_DIR: /coverage
 volumes:
-  - nexusauth-sso-coverage:/coverage/sso
+  - nexusauth-sso-coverage:/coverage
 ```
 
 如果运行时自动发现没有包含目标程序集，可以显式指定要采集的 DLL：
