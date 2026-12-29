@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
+using System.Xml;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -20,7 +21,8 @@ public sealed class CoverageRunService(
     ILogger<CoverageRunService> logger)
 {
     private const long DefaultMaxUploadBytes = 50L * 1024 * 1024;
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> runGates = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> activeRuns = new(StringComparer.Ordinal);
+    private readonly SnapshotIndex snapshots = new(artifactStore);
 
     public async Task<IngestResponse> IngestAsync(IFormCollection form, CancellationToken cancellationToken)
     {
@@ -54,6 +56,11 @@ public sealed class CoverageRunService(
         };
         var repositoryToken = ReadField(form, "repositoryToken", 8192);
 
+        if (metadata.BuildSha.Length > 0 && !InputValidation.TryNormalizeCommitSha(metadata.BuildSha, out _))
+            throw new IngestValidationException("buildSha must be a full Git commit SHA.");
+
+        // Do not supersede a valid snapshot with a truncated or non-XML upload.
+        await ValidateSnapshotAsync(file, cancellationToken);
         await using (var stream = file.OpenReadStream())
         {
             await artifactStore.WriteAsync(RunKey(runId, "coverage.xml"), stream, cancellationToken);
@@ -61,6 +68,7 @@ public sealed class CoverageRunService(
 
         await WriteMetadataAsync(metadata, cancellationToken);
         await WriteStateAsync(runId, RunStatuses.Received, cancellationToken);
+        await snapshots.RegisterAsync(metadata, cancellationToken);
         tokenVault.Store(runId, repositoryToken);
 
         logger.LogInformation("Stored coverage run {RunId}.", runId);
@@ -83,25 +91,86 @@ public sealed class CoverageRunService(
         return await BuildRunResponseAsync(normalizedRunId, metadata, cancellationToken);
     }
 
-    public async Task<RunQueryResponse?> CompareAsync(string runId, CancellationToken cancellationToken)
+    private static async Task ValidateSnapshotAsync(IFormFile file, CancellationToken ct)
     {
+        await using var stream = file.OpenReadStream();
+        using var reader = XmlReader.Create(stream, new XmlReaderSettings
+        {
+            Async = true, DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null
+        });
+        try
+        {
+            if (await reader.MoveToContentAsync() != XmlNodeType.Element || reader.LocalName != "coverage")
+                throw new IngestValidationException("Expected a Cobertura coverage document.");
+            while (await reader.ReadAsync())
+                ct.ThrowIfCancellationRequested();
+        }
+        catch (XmlException)
+        {
+            throw new IngestValidationException("Invalid Cobertura XML.");
+        }
+    }
+
+    public async Task<RunQueryResponse?> CompareAsync(
+        string? runId,
+        CompareRequest? comparisonRequest,
+        CancellationToken cancellationToken)
+    {
+        if (comparisonRequest is not null)
+            ValidateComparisonRequest(comparisonRequest);
+
+        var byIdentity = runId is null;
+        if (byIdentity)
+        {
+            if (comparisonRequest is null ||
+                string.IsNullOrWhiteSpace(comparisonRequest.IssueKey) ||
+                string.IsNullOrWhiteSpace(comparisonRequest.ServiceUk) ||
+                string.IsNullOrWhiteSpace(comparisonRequest.Env))
+                throw new IngestValidationException("issueKey, serviceUk and env are required.");
+
+            runId = await snapshots.FindAsync(comparisonRequest.IssueKey.Trim(),
+                comparisonRequest.ServiceUk.Trim(), comparisonRequest.Env.Trim(),
+                comparisonRequest.BuildSha?.Trim() ?? "", cancellationToken);
+        }
+
         if (!TryNormalizeRunId(runId, out var normalizedRunId))
-        {
             return null;
-        }
 
-        var metadata = await ReadMetadataAsync(normalizedRunId, cancellationToken);
-        if (metadata is null)
-        {
-            return null;
-        }
-
-        var gate = runGates.GetOrAdd(normalizedRunId, _ => new SemaphoreSlim(1, 1));
-        if (!await gate.WaitAsync(0, cancellationToken))
-        {
+        if (!activeRuns.TryAdd(normalizedRunId, 0))
             throw new RunComparisonConflictException();
-        }
 
+        try
+        {
+            var metadata = await ReadMetadataAsync(normalizedRunId, cancellationToken);
+            if (metadata is null || metadata.RunId != normalizedRunId)
+                return null;
+
+            if (comparisonRequest is not null)
+            {
+                var updated = ApplyComparisonRequest(metadata, comparisonRequest, byIdentity);
+                if (updated.Provider != metadata.Provider || updated.Repository != metadata.Repository)
+                    tokenVault.Store(normalizedRunId, "");
+                if (comparisonRequest.RepositoryToken is not null)
+                    tokenVault.Store(normalizedRunId, comparisonRequest.RepositoryToken);
+
+                if (metadata != updated)
+                    await WriteMetadataAsync(updated, cancellationToken);
+                if (!byIdentity)
+                    await snapshots.RegisterAsync(updated, cancellationToken);
+                metadata = updated;
+            }
+
+            return await CompareStoredAsync(normalizedRunId, metadata, cancellationToken);
+        }
+        finally
+        {
+            activeRuns.TryRemove(normalizedRunId, out _);
+        }
+    }
+
+    private async Task<RunQueryResponse> CompareStoredAsync(
+        string normalizedRunId, RunMetadata metadata, CancellationToken cancellationToken)
+    {
         try
         {
             await WriteStateAsync(normalizedRunId, RunStatuses.Comparing, cancellationToken);
@@ -157,10 +226,6 @@ public sealed class CoverageRunService(
             await WriteStateAsync(normalizedRunId, result.Status, CancellationToken.None);
             return await BuildRunResponseAsync(normalizedRunId, metadata, CancellationToken.None);
         }
-        finally
-        {
-            gate.Release();
-        }
     }
 
     public async Task<Stream?> OpenReportAsync(string runId, CancellationToken cancellationToken)
@@ -172,6 +237,18 @@ public sealed class CoverageRunService(
 
         return await artifactStore.OpenReadAsync(
             RunKey(normalizedRunId, "report.html"),
+            cancellationToken);
+    }
+
+    public async Task<Stream?> OpenCoverageAsync(string runId, CancellationToken cancellationToken)
+    {
+        if (!TryNormalizeRunId(runId, out var normalizedRunId))
+        {
+            return null;
+        }
+
+        return await artifactStore.OpenReadAsync(
+            RunKey(normalizedRunId, "coverage.xml"),
             cancellationToken);
     }
 
@@ -212,13 +289,13 @@ public sealed class CoverageRunService(
             metadataValid = false;
         }
 
-        if (!InputValidation.TryValidateRef(metadata.Target, "target", out var targetError))
+        if (metadata.PullRequestNumber is null && !InputValidation.TryValidateRef(metadata.Target, "target", out var targetError))
         {
             AddError($"target: {targetError}");
             metadataValid = false;
         }
 
-        if (!InputValidation.TryValidateRef(metadata.Source, "source", out var sourceError))
+        if (metadata.PullRequestNumber is null && !InputValidation.TryValidateRef(metadata.Source, "source", out var sourceError))
         {
             AddError($"source: {sourceError}");
             metadataValid = false;
@@ -230,7 +307,31 @@ public sealed class CoverageRunService(
             metadataValid = false;
         }
 
-        var coverage = await ParseCoverageAsync(metadata, cancellationToken);
+        GitPullRequest? pullRequest = null;
+        if (metadataValid && metadata.PullRequestNumber is int number)
+        {
+            if (provider is not IPullRequestResolver resolver)
+            {
+                AddError("The provider does not support pull request comparison.");
+                metadataValid = false;
+            }
+            else
+            {
+                try
+                {
+                    pullRequest = await resolver.ResolveAsync(
+                        metadata.Repository, number, buildSha, tokenForRequest, cancellationToken);
+                }
+                catch (InvalidOperationException exception)
+                {
+                    AddError($"GitHub PR #{number}: {exception.Message}");
+                    metadataValid = false;
+                }
+            }
+        }
+
+        var source = pullRequest?.SourceSha ?? metadata.Source;
+        var target = pullRequest?.TargetSha ?? metadata.Target;
         GitCompareResult? compareResult = null;
         if (metadataValid && provider is not null)
         {
@@ -239,8 +340,8 @@ public sealed class CoverageRunService(
                 compareResult = await provider.CompareAsync(
                     new GitCompareRequest(
                         metadata.Repository,
-                        metadata.Target,
-                        metadata.Source,
+                        target,
+                        source,
                         tokenForRequest),
                     cancellationToken);
             }
@@ -262,9 +363,9 @@ public sealed class CoverageRunService(
             }
         }
 
-        var sourceSha = NormalizeShaOrNull(compareResult?.SourceSha, "source", AddError);
-        var targetSha = NormalizeShaOrNull(compareResult?.TargetSha, "target", AddError);
-        var baselineSha = NormalizeShaOrNull(compareResult?.BaselineSha, "comparison baseline", AddError);
+        var sourceSha = NormalizeShaOrNull(compareResult?.SourceSha, "source", AddError, compareResult is not null);
+        var targetSha = NormalizeShaOrNull(compareResult?.TargetSha, "target", AddError, compareResult is not null);
+        var baselineSha = NormalizeShaOrNull(compareResult?.BaselineSha, "comparison baseline", AddError, compareResult is not null);
         var mergeBaseSha = NormalizeShaOrNull(compareResult?.MergeBaseSha, "merge-base", AddError, required: false);
 
         if (sourceSha is not null &&
@@ -273,6 +374,14 @@ public sealed class CoverageRunService(
         {
             AddError(
                 $"Build commit '{normalizedBuildSha}' does not match the resolved source SHA '{sourceSha}'.");
+        }
+
+        if (pullRequest is not null &&
+            (sourceSha != pullRequest.SourceSha || targetSha != pullRequest.TargetSha ||
+             (sourceSha == pullRequest.MergeCommitSha && baselineSha != targetSha)))
+        {
+            AddError("GitHub comparison does not match the pinned PR commits or merge parent.");
+            metadataValid = false;
         }
 
         var buildProvenanceVerified = false;
@@ -289,8 +398,8 @@ public sealed class CoverageRunService(
                         sourceSha,
                         providerName,
                         metadata.Repository,
-                        metadata.Source,
-                        metadata.Target,
+                        source,
+                        target,
                         targetSha),
                     cancellationToken);
                 buildProvenanceVerified = provenance.Verified;
@@ -312,9 +421,9 @@ public sealed class CoverageRunService(
             }
         }
 
-        var coverageResult = calculator.Calculate(
-            compareResult?.Files ?? Array.Empty<DiffFile>(),
-            coverage);
+        var coverageResult = compareResult is null
+            ? new ChangeCoverageResult()
+            : calculator.Calculate(compareResult.Files, await ParseCoverageAsync(metadata, cancellationToken));
         foreach (var calculationError in coverageResult.Errors)
         {
             AddError(calculationError);
@@ -355,10 +464,14 @@ public sealed class CoverageRunService(
             Status = trusted ? RunStatuses.Completed : RunStatuses.Undetermined,
             Trusted = trusted,
             BuildProvenanceVerified = buildProvenanceVerified,
-            Source = metadata.Source,
-            Target = metadata.Target,
+            PullRequest = pullRequest,
+            Source = pullRequest?.HeadRef ?? metadata.Source,
+            Target = pullRequest?.BaseRef ?? metadata.Target,
             Provider = providerName,
             Repository = metadata.Repository,
+            ServiceUk = metadata.ServiceUk,
+            Env = metadata.Env,
+            PullRequestNumber = metadata.PullRequestNumber,
             IssueKey = metadata.IssueKey,
             BuildSha = string.IsNullOrWhiteSpace(metadata.BuildSha) ? null : metadata.BuildSha.Trim(),
             SourceSha = sourceSha,
@@ -369,6 +482,7 @@ public sealed class CoverageRunService(
             ChangedLines = coverageResult.ChangedLines,
             CoveredChangedLines = coverageResult.CoveredChangedLines,
             UncoveredChangedLines = coverageResult.UncoveredChangedLines,
+            ObservedCoverageRate = identityVerified && providerComplete ? coverageResult.CoverageRate : null,
             CoverageRate = trusted ? coverageResult.CoverageRate : null,
             UncoveredFiles = coverageResult.UncoveredFiles,
             UncoveredLines = coverageResult.UncoveredLines,
@@ -396,7 +510,7 @@ public sealed class CoverageRunService(
             };
         }
 
-        return await coberturaParser.ParseAsync(stream, pathPrefix, cancellationToken);
+        return await coberturaParser.ParseAsync(stream, pathPrefix, cancellationToken, metadata.RepositorySubdirectory);
     }
 
     private async Task<IReadOnlyList<string>> SendNotificationsAsync(
@@ -503,13 +617,15 @@ public sealed class CoverageRunService(
             metadata.Env,
             metadata.InstanceId,
             metadata.FileName,
-            metadata.Source,
-            metadata.Target,
+            result?.PullRequest?.HeadRef ?? metadata.Source,
+            result?.PullRequest?.BaseRef ?? metadata.Target,
             metadata.Provider,
             metadata.Repository,
             metadata.IssueKey,
             metadata.BuildSha,
             metadata.PathPrefix,
+            metadata.RepositorySubdirectory,
+            metadata.PullRequestNumber,
             result is null ? null : $"/api/coverage/runs/{runId}/report.html",
             result);
     }
@@ -559,6 +675,94 @@ public sealed class CoverageRunService(
             cancellationToken);
     }
 
+    private static RunMetadata ApplyComparisonRequest(
+        RunMetadata metadata, CompareRequest request, bool byIdentity)
+    {
+        // Legacy uploads can be bound once by runId. An indexed lookup must match all fields.
+        string Bind(string field, string? supplied, string saved, bool sha = false)
+        {
+            if (supplied is null)
+                return saved;
+            var value = supplied.Trim();
+            if ((byIdentity || saved.Length > 0) &&
+                !string.Equals(value, saved, sha ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                throw new IngestValidationException($"{field} does not match the stored snapshot.");
+            return value;
+        }
+
+        var explicitRefs = request.Source is not null || request.Target is not null;
+        if (request.PullRequestNumber.HasValue && explicitRefs)
+            throw new IngestValidationException("Specify pullRequestNumber or source/target, not both.");
+        if (metadata.PullRequestNumber.HasValue && explicitRefs &&
+            (string.IsNullOrWhiteSpace(request.Source) || string.IsNullOrWhiteSpace(request.Target)))
+            throw new IngestValidationException("Switching from PR to branch comparison requires both source and target.");
+
+        var pr = explicitRefs ? null : request.PullRequestNumber ?? metadata.PullRequestNumber;
+        var subdirectory = UseProvidedValue(request.RepositorySubdirectory, metadata.RepositorySubdirectory);
+        if (subdirectory.Length != 0 &&
+            !UnifiedDiffParser.TryNormalizeRepositoryPath(subdirectory, out subdirectory, out var error))
+            throw new IngestValidationException($"repositorySubdirectory: {error}");
+
+        var updated = metadata with
+        {
+            ServiceUk = Bind("serviceUk", request.ServiceUk, metadata.ServiceUk),
+            Env = Bind("env", request.Env, metadata.Env),
+            IssueKey = Bind("issueKey", request.IssueKey, metadata.IssueKey),
+            BuildSha = Bind("buildSha", request.BuildSha, metadata.BuildSha, sha: true),
+            PullRequestNumber = pr,
+            Source = pr.HasValue ? "" : UseProvidedValue(request.Source, metadata.Source),
+            Target = pr.HasValue ? "" : UseProvidedValue(request.Target, metadata.Target),
+            Provider = UseProvidedValue(request.Provider, pr.HasValue ? "github" : metadata.Provider).ToLowerInvariant(),
+            Repository = UseProvidedValue(request.Repository, metadata.Repository),
+            RepositorySubdirectory = subdirectory,
+            PathPrefix = UseProvidedValue(request.PathPrefix, metadata.PathPrefix)
+        };
+        if (pr.HasValue && (pr <= 0 || updated.Provider != "github" ||
+            !InputValidation.TryValidateRepository("github", updated.Repository, out _) ||
+            !InputValidation.TryNormalizeCommitSha(updated.BuildSha, out _) ||
+            updated.ServiceUk.Length == 0 || updated.Env.Length == 0 || updated.IssueKey.Length == 0))
+            throw new IngestValidationException(
+                "PR comparison requires github, owner/repo, positive pullRequestNumber, issueKey, serviceUk, env and buildSha.");
+        if (byIdentity && !pr.HasValue &&
+            (!InputValidation.TryValidateRepository(updated.Provider, updated.Repository, out _) ||
+             !InputValidation.TryValidateRef(updated.Source, "source", out _) ||
+             !InputValidation.TryValidateRef(updated.Target, "target", out _)))
+            throw new IngestValidationException(
+                "Specify a GitHub repository and pullRequestNumber, or provider, repository, source and target.");
+        return updated;
+    }
+
+    private static void ValidateComparisonRequest(CompareRequest request)
+    {
+        ValidateLength(request.ServiceUk, "serviceUk", 512);
+        ValidateLength(request.Env, "env", 128);
+        if (request.BuildSha is not null && !InputValidation.TryNormalizeCommitSha(request.BuildSha, out _))
+            throw new IngestValidationException("buildSha must be a full Git commit SHA.");
+        ValidateLength(request.Provider, "provider", 64);
+        ValidateLength(request.Repository, "repository", 512);
+        ValidateLength(request.Source, "source", 255);
+        ValidateLength(request.Target, "target", 255);
+        ValidateLength(request.BuildSha, "buildSha", 128);
+        ValidateLength(request.IssueKey, "issueKey", 512);
+        ValidateLength(request.RepositorySubdirectory, "repositorySubdirectory", 1024);
+        ValidateLength(request.PathPrefix, "pathPrefix", 1024);
+        ValidateLength(request.RepositoryToken, "repositoryToken", 8192);
+    }
+
+    private static void ValidateLength(string? value, string fieldName, int maxLength)
+    {
+        if (value is not null && value.Length > maxLength)
+        {
+            throw new IngestValidationException(
+                $"Compare field '{fieldName}' exceeds {maxLength} characters.");
+        }
+    }
+
+    private static string UseProvidedValue(string? value, string current)
+    {
+        return value is null ? current : value.Trim();
+    }
+
     private string? GetConfiguredToken(string providerName)
     {
         return providerName.ToLowerInvariant() switch
@@ -580,6 +784,9 @@ public sealed class CoverageRunService(
             Target = metadata.Target,
             Provider = metadata.Provider,
             Repository = metadata.Repository,
+            ServiceUk = metadata.ServiceUk,
+            Env = metadata.Env,
+            PullRequestNumber = metadata.PullRequestNumber,
             IssueKey = metadata.IssueKey,
             BuildSha = string.IsNullOrWhiteSpace(metadata.BuildSha) ? null : metadata.BuildSha.Trim(),
             CoverageRate = null,

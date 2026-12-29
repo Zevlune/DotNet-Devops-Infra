@@ -2,18 +2,19 @@ using System.Text.Json;
 
 namespace Coverage.Sidecar;
 
-public sealed class DispatcherUploadClient(IHttpClientFactory clients, ILogger<DispatcherUploadClient> logger)
+public sealed class DispatcherUploadClient(
+    IHttpClientFactory clients,
+    ILogger<DispatcherUploadClient> logger)
 {
     public async Task<string?> UploadAsync(
         Uri uri,
         MultipartFormDataContent form,
         CancellationToken cancellationToken)
     {
-        using var upload = new HttpRequestMessage(HttpMethod.Post, uri) { Content = form };
-        using var response = await clients.CreateClient("upload").SendAsync(upload, cancellationToken);
+        using var response = await clients.CreateClient("upload").PostAsync(uri, form, cancellationToken);
         response.EnsureSuccessStatusCode();
         string? runId = null;
-        if (response.Content.Headers.ContentType?.MediaType == "application/json")
+        if (string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))
         {
             try
             {
@@ -24,6 +25,12 @@ public sealed class DispatcherUploadClient(IHttpClientFactory clients, ILogger<D
             }
             catch (JsonException) { logger.LogWarning("Upload service returned invalid JSON; runId is unavailable."); }
         }
+
+        // An HTTP 200 from a proxy or login page is not a Dispatcher receipt.
+        // Keep legacy, non-Dispatcher upload destinations compatible.
+        if (uri.AbsolutePath.TrimEnd('/').EndsWith("/api/coverage/ingest", StringComparison.OrdinalIgnoreCase) &&
+            !Guid.TryParseExact(runId, "N", out _))
+            throw new InvalidDataException("Dispatcher did not return a valid runId. The snapshot was retained.");
 
         return runId;
     }

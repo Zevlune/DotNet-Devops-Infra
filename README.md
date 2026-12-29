@@ -1,2 +1,15 @@
 # DotNet-Devops-Infra
-DotNet-Devops-Infra的基础建设，里面包含一些可采集.Net平台的代码测试覆盖率报告的基础设施
+
+[Sidecar](src/Coverage.Sidecar/README.md) 在业务容器中采集 Cobertura XML。[Dispatcher](src/Coverage.Dispatcher/README.md) 保存快照，按需求、服务、环境和 Git 变更生成增量覆盖率报告。
+
+## GitHub Actions
+
+| 工作流 | 触发方式 | 产物 |
+| --- | --- | --- |
+| [Coverage CI](.github/workflows/pr-ci.yml) | PR、合并队列、推送到 `main` 或 `ci/**` | Release 构建、单元测试、模拟 GitHub 比较和真实容器上传验证。镜像仅在 runner 本地使用 |
+| [Build coverage base image](.github/workflows/build-coverage-image.yml) | 手动输入标签 | `18790997531/dotnet-runtime-coverage:<tag>`，供业务镜像继承，内含 Sidecar |
+| [Build and Push Coverage Dispatcher Docker Image](.github/workflows/build-dispatcher-image.yml) | 从 `main` 手动输入新版本 | `18790997531/coverage-dispatcher:<tag>`，供内网部署 |
+
+Dispatcher 工作流使用仓库的 `DOCKERHUB_TOKEN`，需要对目标仓库有推送权限。工作流合入默认分支后，在 Actions 中选中对应工作流，点击 **Run workflow**，选择 `main` 并输入新版本，例如 `1.0.0`。检查通过后会构建 `linux/amd64` 镜像，在同一镜像中验证 XML 上传、落盘和下载，然后只推送指定版本。工作流会检查版本是否已存在，不更新 `latest`。
+
+部署时从运行摘要复制带摘要值的 `COVERAGE_DISPATCHER_IMAGE`，按 [Dispatcher 部署说明](src/Coverage.Dispatcher/README.md#docker-部署和大容量挂载) 拉取镜像。内网服务器无需源代码或 .NET SDK。本地开发可按 [上传联调](demo/coverage-sample/README.md#本地上传联调) 从源码构建，不依赖已发布镜像。

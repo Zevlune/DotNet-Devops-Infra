@@ -6,23 +6,23 @@ namespace Coverage.Sidecar;
 
 public sealed class SnapshotService(
     DispatcherUploadClient uploadClient,
+    IConfiguration configuration,
     ILogger<SnapshotService> logger)
 {
+    private const string BuildShaConfigurationKey = "COVERAGE_BUILD_SHA";
+    private const int MaxIssueKeyLength = 512;
     private readonly SemaphoreSlim gate = new(1, 1);
 
     public async Task<SnapshotResponse> CreateAndUploadAsync(SnapshotRequest request,
         CancellationToken cancellationToken)
     {
-        var snapshotUrl = request.UploadUrl?.Trim();
+        var uri = ResolveUploadUrl(request.UploadUrl, configuration["COVERAGE_UPLOAD_URL"]);
         var serviceUk = request.ServiceUk?.Trim();
         var environment = request.Env?.Trim();
         var reportType = request.ReportType;
         var timeoutSeconds = request.TimeoutSeconds ?? 120;
-
-        if (string.IsNullOrWhiteSpace(snapshotUrl))
-        {
-            throw new ArgumentException("uploadUrl is required.");
-        }
+        var issueKey = request.IssueKey?.Trim();
+        var buildSha = ResolveBuildSha(request.BuildSha, configuration[BuildShaConfigurationKey]);
 
         if (string.IsNullOrWhiteSpace(serviceUk))
         {
@@ -39,10 +39,9 @@ public sealed class SnapshotService(
             throw new ArgumentException("timeoutSeconds must be greater than 0.");
         }
 
-        if (!Uri.TryCreate(snapshotUrl, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        if (!string.IsNullOrEmpty(issueKey) && issueKey.Length > MaxIssueKeyLength)
         {
-            throw new ArgumentException("uploadUrl must be an absolute HTTP or HTTPS URL.");
+            throw new ArgumentException($"issueKey must be {MaxIssueKeyLength} characters or fewer.");
         }
 
         if (!await gate.WaitAsync(0, cancellationToken))
@@ -72,15 +71,16 @@ public sealed class SnapshotService(
             start.ArgumentList.Add(serviceUk);
             using var process = Process.Start(start) ??
                                 throw new InvalidOperationException("Could not start dotnet-coverage.");
-            var stdout = await process.StandardOutput.ReadToEndAsync();
-            var stderr = await process.StandardError.ReadToEndAsync();
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
             try
             {
                 await process.WaitForExitAsync(timeout.Token);
+                await Task.WhenAll(stdout, stderr);
             }
             catch (OperationCanceledException)
             {
-                process.Kill(entireProcessTree: true);
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
                 await process.WaitForExitAsync(CancellationToken.None);
                 throw;
             }
@@ -88,7 +88,7 @@ public sealed class SnapshotService(
             if (process.ExitCode != 0)
             {
                 throw new InvalidOperationException(
-                    $"dotnet-coverage exited with {process.ExitCode}: {stderr} {stdout}");
+                    $"dotnet-coverage exited with {process.ExitCode}: {await stderr} {await stdout}");
             }
 
             if (!File.Exists(path) || new FileInfo(path).Length == 0)
@@ -115,6 +115,16 @@ public sealed class SnapshotService(
             form.Add(new StringContent(reportType.ToString()), "reportType");
             form.Add(new StringContent(environment), "env");
             form.Add(new StringContent(fileName), "fileName");
+            if (!string.IsNullOrEmpty(issueKey))
+            {
+                form.Add(new StringContent(issueKey), "issueKey");
+            }
+
+            if (!string.IsNullOrEmpty(buildSha))
+            {
+                form.Add(new StringContent(buildSha), "buildSha");
+            }
+
             var runId = await uploadClient.UploadAsync(uri, form, timeout.Token);
             stream.Close();
             try
@@ -141,5 +151,42 @@ public sealed class SnapshotService(
         {
             gate.Release();
         }
+    }
+
+    private static Uri ResolveUploadUrl(string? requested, string? configured)
+    {
+        static Uri Parse(string? value)
+        {
+            if (!Uri.TryCreate(value?.Trim(), UriKind.Absolute, out var uri) ||
+                uri.Scheme is not ("http" or "https") || uri.Host.Length == 0 ||
+                uri.UserInfo.Length != 0 || uri.OriginalString.Contains('#'))
+                throw new ArgumentException("Provide an HTTP(S) uploadUrl or configure COVERAGE_UPLOAD_URL.");
+            return uri;
+        }
+
+        if (string.IsNullOrWhiteSpace(configured))
+            return Parse(requested);
+
+        var destination = Parse(configured);
+        if (!string.IsNullOrWhiteSpace(requested) && Parse(requested).AbsoluteUri != destination.AbsoluteUri)
+            throw new ArgumentException("uploadUrl must match COVERAGE_UPLOAD_URL.");
+        return destination;
+    }
+
+    private static string? ResolveBuildSha(string? requestBuildSha, string? configuredBuildSha)
+    {
+        var requested = requestBuildSha?.Trim();
+        var configured = configuredBuildSha?.Trim();
+
+        if (!string.IsNullOrEmpty(configured) && !string.IsNullOrEmpty(requested) &&
+            !string.Equals(configured, requested, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"buildSha conflicts with {BuildShaConfigurationKey}.");
+
+        var sha = string.IsNullOrEmpty(configured) ? requested : configured;
+        if (string.IsNullOrEmpty(sha))
+            return null;
+        if (sha.Length is not (40 or 64) || !sha.All(char.IsAsciiHexDigit))
+            throw new ArgumentException("buildSha must be a full Git commit SHA.");
+        return sha;
     }
 }

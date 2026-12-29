@@ -8,7 +8,11 @@ public sealed class MemoryTokenVault
 
     public void Store(string runId, string token)
     {
-        if (!string.IsNullOrWhiteSpace(token))
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            tokens.TryRemove(runId, out _);
+        }
+        else
         {
             tokens[runId] = token.Trim();
         }

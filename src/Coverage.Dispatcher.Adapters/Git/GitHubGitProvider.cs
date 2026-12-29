@@ -6,11 +6,11 @@ using Microsoft.Extensions.Configuration;
 
 namespace Coverage.Dispatcher.Adapters;
 
-public sealed class GitHubGitProvider(
+public sealed partial class GitHubGitProvider(
     IHttpClientFactory httpClientFactory,
     OutboundUrlPolicy outboundUrlPolicy,
     UnifiedDiffParser diffParser,
-    IConfiguration configuration) : IGitProvider
+    IConfiguration configuration) : IGitProvider, IPullRequestResolver
 {
     public const string HttpClientName = "github";
     public string Name => "github";
@@ -257,6 +257,12 @@ public sealed class GitHubGitProvider(
                 if (parsed.Errors.Count > 0)
                 {
                     errors.AddRange(parsed.Errors);
+                    continue;
+                }
+
+                if (GetInt64(fileElement, "additions") is long additions && additions != parsed.AddedOrModifiedLines.Count)
+                {
+                    errors.Add($"GitHub file '{normalizedPath}' patch does not match its reported additions.");
                     continue;
                 }
 

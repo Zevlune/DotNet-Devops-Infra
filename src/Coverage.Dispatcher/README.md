@@ -6,7 +6,7 @@
 
 Dispatcher 在仓库根解决方案 `Coverage.sln` 中按职责拆分为以下项目，同时包含 `Coverage.Sidecar`：
 
-- `src/Coverage.Dispatcher`：Web Host，仅保留 `Program.cs`、`README.md` 和 `fixtures/`，负责 API 端点与依赖注入组装。
+- `src/Coverage.Dispatcher`：Web Host，负责 API 端点与依赖注入组装。
 - `src/Coverage.Dispatcher.Application`：模型、Cobertura 与 unified diff 解析、变更覆盖率计算、报告构建、运行服务以及 Git、通知、制品存储和构建来源验证接口。
 - `src/Coverage.Dispatcher.Adapters`：GitHub/GitLab Git 适配器和邮件、钉钉、企业微信通知渠道。
 - `src/Coverage.Dispatcher.Infrastructure`：本地文件与 S3 兼容制品存储，以及出站 URL 安全策略。
@@ -24,31 +24,81 @@ Dispatcher 在仓库根解决方案 `Coverage.sln` 中按职责拆分为以下�
 4. 用字符串和基础类库自行生成最终 HTML 与 JSON 报告；
 5. 在配置开启时发送邮件、钉钉或企业微信通知。
 
-## 接口
+## 从运行中的 Sidecar 生成 GitHub 增量报告
 
-| 方法 | 路径 | 鉴权 | 说明 |
-| --- | --- | --- | --- |
-| `GET` | `/health` | 匿名 | 进程健康检查，不检查 Git、存储或通知依赖 |
-| `POST` | `/api/coverage/ingest` | `X-API-Key`（配置后） | 接收原始 Cobertura multipart 上传，返回 `runId` |
-| `POST` | `/api/coverage/runs/{runId}/compare` | `X-API-Key`（配置后） | **显式触发**一次比较并同步返回结果 |
-| `GET` | `/api/coverage/runs/{runId}` | `X-API-Key`（配置后） | 查询状态、元数据和比较结果 |
-| `GET` | `/api/coverage/runs/{runId}/report.html` | `X-API-Key`（配置后） | 返回生成的 HTML 报告 |
+先按下方 Docker 部署说明启动 Dispatcher。示例假设 CI 已给业务容器注入实际构建的完整提交号 `COVERAGE_BUILD_SHA` 和容器能访问的完整 `COVERAGE_UPLOAD_URL`。如果没有注入 SHA，可以在快照请求里传 `buildSha`。基础镜像里包含 Sidecar，更新 Sidecar 后先重建基础镜像，再重建业务镜像。
 
-`POST /api/coverage/ingest` **不会自动触发比较**。当前版本必须再显式调用一次 `POST /api/coverage/runs/{runId}/compare`，请求体为空。比较完成后才会按通知配置发送通知。比较接口同步返回最终状态；同一 `runId` 的并发 compare 返回 `409`，不存在的 run 返回 `404`。
+在业务请求或测试完成后调用一次 Sidecar。示例中的服务名应与采集 session ID 一致。已配置 `COVERAGE_UPLOAD_URL` 时，可省略下面的 `uploadUrl`，也可显式传入相同地址；未配置时必须在请求中提供完整上传地址。本地仅验证上传和存储可用[联调配置](../../demo/coverage-sample/README.md#本地上传联调)。
 
-### 入站鉴权
-
-设置 `COVERAGE_DISPATCHER_API_KEY` 后，所有 `/api/coverage/**` 请求必须携带：
-
-```http
-X-API-Key: <secret>
+```bash
+curl -fsS http://127.0.0.1:6200/coverage \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "uploadUrl":"https://coverage.example.com/api/coverage/ingest",
+    "serviceUk":"coverage-sample","env":"dev","issueKey":"REQ-123",
+    "reportType":"incremental"
+  }'
 ```
 
-鉴权使用 SHA-256 后固定时间比较，避免简单字符串比较的时序差异。`/health` 保持匿名。
+保留返回的 `runId`。Sidecar 在容器内的 `/coverage/snapshots/` 创建累计快照，成功上传后删除临时文件，失败时保留已生成的文件。它不会清零采集计数。需求标识用于关联快照，不能隔离同一 session 中不同测试的命中记录。要按单次测试统计，请使用独立 session。
 
-如果 sidecar 使用 `COVERAGE_UPLOAD_API_KEY` 作为上传凭证，应让 `COVERAGE_UPLOAD_API_KEY` 与 dispatcher 的 `COVERAGE_DISPATCHER_API_KEY` 使用同一密钥；sidecar 上传时会把该值放入 `X-API-Key` 请求头。
+然后由 CI 或 DevOps 指定需求对应的 GitHub 仓库与 PR 号。把示例值替换成实际值。这里的 `repositorySubdirectory` 仅用于从子目录独立构建的 demo，仓库根目录构建通常省略。
 
-未设置 `COVERAGE_DISPATCHER_API_KEY` 时不启用入站鉴权。生产部署应始终设置密钥，并通过防火墙、反向代理或私有网络限制访问；服务对公网暴露时还应启用 TLS。容器监听 `0.0.0.0` 时必须特别确认鉴权和网络边界，默认的本地开发地址只应供本机访问。
+```bash
+export DISPATCHER_URL=https://coverage.example.com
+curl -fsS "$DISPATCHER_URL/api/coverage/compare" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "issueKey":"REQ-123","serviceUk":"coverage-sample","env":"dev",
+    "repository":"org/repo","pullRequestNumber":7,
+    "repositorySubdirectory":"demo/coverage-sample"
+  }' -o comparison.json
+
+REPORT_PATH=$(python3 -c 'import json; print(json.load(open("comparison.json"))["reportUrl"])')
+curl -fsS "$DISPATCHER_URL$REPORT_PATH" -o report.html
+```
+
+- 按 `issueKey`、`serviceUk`、`env` 区分大小写精确查询，默认读取最后接收且带构建 SHA 的快照。建议 CI 额外传 `buildSha`，选择该提交下最新一份快照。找不到返回 404。每次只比较一个 PR 和一份快照，不会根据需求文字搜索 PR 或合并多个实例。
+- 重算时只调用 Dispatcher。它重读已存 XML 并重新向 GitHub 取数，PR 和分支可能已经变化。需要固定版本时用完整提交 SHA 指定 `source` 和 `target`。同一个 run 的 HTML 和 JSON 由最后一次比较覆盖。
+- 旧版 Sidecar 缺少需求号或 SHA 时，第一次向 `POST /api/coverage/runs/{runId}/compare` 提交上面的 JSON 并补齐 `buildSha`。绑定后建立索引，已有的需求、服务、环境和构建不能改。已保存比较参数后，可以向同一地址发送空 POST 重算。
+- 返回的 `result.observedCoverageRate` 是已核对源码版本、差异及路径后计算的参考比例，0.5 即 50%。默认未接入独立构建来源证明，`trusted=false`、`status=undetermined`、`coverageRate=null`。门禁必须检查 `trusted`。当参考值也为空时，查看 `result.errors` 和 `result.unmappedCoverageFiles`。
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/health` | 进程健康检查，不检查 Git、存储或通知依赖 |
+| `POST` | `/api/coverage/ingest` | 接收原始 Cobertura multipart 上传，返回 `runId` |
+| `POST` | `/api/coverage/compare` | 按需求、服务、环境和可选构建 SHA 找快照并比较 |
+| `POST` | `/api/coverage/runs/{runId}/compare` | **显式触发**一次比较并同步返回结果 |
+| `GET` | `/api/coverage/runs/{runId}` | 查询状态、元数据和比较结果 |
+| `GET` | `/api/coverage/runs/{runId}/report.html` | 返回生成的 HTML 报告 |
+| `GET` | `/api/coverage/runs/{runId}/coverage.xml` | 读取已保存的原始 Cobertura XML |
+
+上传后需要显式触发比较。比较同步返回结果，完成后按配置通知。同一个 run 并发比较返回 409，找不到快照返回 404。省略的参数沿用上次配置，`repositoryToken` 仅在当前进程内存中保存。
+
+手工比较分支或提交时传入以下字段，省略 `pullRequestNumber`。通过 `/api/coverage/compare` 调用还需提供服务与环境，通过 runId 调用可复用已有身份。
+
+```json
+{
+  "provider": "github",
+  "repository": "owner/repository",
+  "source": "feature/coverage",
+  "serviceUk": "coverage-sample",
+  "env": "dev",
+  "target": "main",
+  "buildSha": "<40位完整source commit SHA>",
+  "issueKey": "TASK-123",
+  "pathPrefix": "/app",
+  "repositoryToken": "<可选令牌>"
+}
+```
+
+### 服务访问范围
+
+Dispatcher 面向内网提供服务，所有入口均免鉴权，任何能连通服务地址的人都可以上传快照、发起比较、查询状态并下载 XML 与 HTML 报告。请通过内网边界、防火墙或反向代理限制来源，不要直接暴露到公网。
+
+Sidecar 配置 `COVERAGE_UPLOAD_URL` 后即固定唯一上传目标，请求可省略 `uploadUrl`，也可显式传入但必须与该完整地址一致；未配置时，请求必须提供完整 HTTP 或 HTTPS 上传地址。Sidecar 的 6200 端口应仅开放给可信调用方。
 
 ## 上传协议
 
@@ -59,19 +109,19 @@ X-API-Key: <secret>
 | `file` | 是 | 原始 Cobertura XML 文件；dispatcher 原样保存 |
 | `serviceUk` | 否 | 服务标识；Sidecar 当前发送的字段 |
 | `reportType` | 否 | 报告类型元数据，例如 `full` / `incremental` |
-| `env` | 否 | 环境标识；sidecar 从 `ENV` 读取 |
-| `instanceId` | 否 | 实例标识；Sidecar 当前发送的字段 |
+| `env` | 否 | 环境标识，来自 Sidecar 请求体 |
+| `instanceId` | 否 | 实例标识，可由其他上传客户端提供 |
 | `fileName` | 否 | 原始文件名元数据；存储路径不使用该值 |
-| `provider` | 比较时必填 | `github` 或 `gitlab` |
+| `provider` | 手工比较时必填，PR 默认 github | `github` 或 `gitlab` |
 | `repository` | 比较时必填 | `owner/repo`（GitHub）或 `group[/subgroup]/project`（GitLab），不能是 URL |
-| `source` | 比较时必填 | 待验证的源码分支、标签或提交引用，比较前先解析为完整 SHA |
-| `target` | 比较时必填 | 比较目标/基线分支、标签或提交引用，比较前先解析为完整 SHA |
+| `source` | 手工比较时必填 | 待验证的源码分支、标签或提交引用，比较前先解析为完整 SHA |
+| `target` | 手工比较时必填 | 比较目标/基线分支、标签或提交引用，比较前先解析为完整 SHA |
 | `buildSha` | 比较时必填 | 构建镜像配置声明的完整 Git commit SHA（40 或 64 位十六进制） |
-| `issueKey` | 否 | 需求或工单号，用于报告与通知 |
+| `issueKey` | 索引和 PR 比较必填 | 需求或工单号，与服务、环境、构建一起定位 XML |
 | `pathPrefix` | 否 | 当前 run 的路径前缀；非空时覆盖 `COVERAGE_PATH_PREFIX` |
 | `repositoryToken` | 否 | 仅用于本次 Git API 请求的令牌；只在进程内存中保留，不写入磁盘、结果、HTML、日志或通知 |
 
-入站解析时读取 `serviceUk` 和 `instanceId`，并统一保存为这两个字段。查询运行状态的 JSON 使用 `serviceUk`、`instanceId`。业务容器使用的标准环境变量是 `SERVICEUK`、`INSTANCEID`、`ENV`。
+入站解析时读取 `serviceUk` 和 `instanceId`，并统一保存为这两个字段。查询运行状态的 JSON 使用 `serviceUk`、`instanceId`。Sidecar 从调用者提供的 JSON 读取 `serviceUk`、`env`，不会自动上传 `instanceId`。
 
 上传成功返回：
 
@@ -82,7 +132,7 @@ X-API-Key: <secret>
 }
 ```
 
-`repositoryToken` 优先于环境变量 `GITHUB_TOKEN` / `GITLAB_TOKEN`。进程重启后内存令牌丢失，此时应使用环境变量令牌或重新上传。Dispatcher 只将令牌放入 `Authorization: Bearer ...`（GitHub）或 `PRIVATE-TOKEN`（GitLab）请求头，不放入 URL。
+`repositoryToken` 优先于环境变量 `GITHUB_TOKEN` / `GITLAB_TOKEN`。进程重启后内存令牌丢失，此时应使用环境变量令牌或在 compare 请求中重新提供。Dispatcher 只将令牌放入 `Authorization: Bearer ...`（GitHub）或 `PRIVATE-TOKEN`（GitLab）请求头，不放入 URL。
 
 ## 本地存储
 
@@ -95,6 +145,10 @@ runs/{runId}/state.json
 runs/{runId}/result.json
 runs/{runId}/report.html
 ```
+
+`coverage.xml` 在 ingest 后会一直保留，compare 成功或失败都不会删除。重复调用同一个 `runId` 的 compare 会复用这个 XML。每次 Sidecar 重新上传都会生成新的 `runId` 和独立目录。使用 `GET /api/coverage/runs/{runId}/coverage.xml` 可以核对 Dispatcher 当前保存的原始文件。
+
+索引位于同一存储根目录的 `index/snapshots/{前两位}/{哈希}.json`，仅保存 runId 与接收时间。每份完整身份的快照更新三字段和指定 SHA 两种索引，无需扫描全部历史目录。备份或迁移时一起保留 `runs/` 和 `index/`。索引写入与比较锁仅在单进程内协调，请部署单实例。
 
 存储通过 Application 项目中的 `IArtifactStore` 抽象。Infrastructure 项目当前包含本地 `FileArtifactStore` 和 S3 兼容的 `S3ArtifactStore`，均只使用 .NET 基础类库，没有引用云 SDK：
 
@@ -124,7 +178,17 @@ OSS、其他对象存储或自建存储当前未提供内置适配器。接入�
 | `COVERAGE_GIT_TIMEOUT_SECONDS` | `30` | 单次 Git API 请求超时，最大 300 秒 |
 | `COVERAGE_MAX_GIT_RESPONSE_BYTES` | `52428800` | 单个 Git API 响应大小上限 |
 
-GitHub provider 依次调用：
+PR 模式先查询 `GET /repos/{owner}/{repo}/pulls/{number}`，确认仓库、状态和构建 SHA。私有仓库的令牌需有读取 PR 和仓库内容的权限。
+
+| 快照对应的版本 | 比较方式 |
+| --- | --- |
+| 开放 PR 的 head | 使用 head 和 base 对应的提交，按 merge-base 统计 |
+| 开放 PR 的测试合并提交 | 核实两个父提交分别为 base 和 head，比较合并结果与第一父提交 |
+| 已合并的双亲提交或对应原 head | 校验第二父提交为 PR head，用第一父提交定位合并前的目标版本，源为实际构建版本 |
+| 已合并的单亲提交 | 仅当 PR 有一个提交且构建为合并结果时自动处理。多个提交的 squash 或 rebase 请手工指定改动前后的完整 SHA |
+
+已关闭未合并、提交不匹配或父提交不明确时不提供参考比例。PR 比较与手工比较都继续执行以下步骤。
+
 
 1. `GET /repos/{owner}/{repo}/commits/{source}` 解析实际 source SHA；
 2. `GET /repos/{owner}/{repo}/commits/{target}` 解析实际 target SHA；
@@ -166,6 +230,7 @@ Cobertura 解析只使用 `System.Xml`，禁用 DTD 和外部实体解析，读�
 - 如果配置了 `pathPrefix`（multipart 字段优先于 `COVERAGE_PATH_PREFIX`），先剥离匹配的前缀；
 - 仍为绝对路径时，支持剥离 `/src/` 与 `/app/` 容器/构建根前缀；
 - 规范化后的路径必须是仓库相对路径，不能包含 `..` 或无效段；
+- 如果 compare 请求设置了 `repositorySubdirectory`，在规范化的 XML 路径前补上仓库子目录。例如 `/src/src/CoverageSample.Api/GreetingService.cs` 经默认规则去除首个 `/src/` 后，补上 `demo/coverage-sample` 即得到仓库路径。该选项不排除其他文件。
 - 与 diff 路径执行**区分大小写的精确匹配**。没有后缀匹配、没有大小写不敏感兜底，避免 Linux 或大小写冲突仓库中的错误归因。
 
 任何无法映射的 Cobertura 文件、空报告、无效 XML、任何未在 Cobertura 中精确匹配到的改动文件（包括扩展名不在 XML 中的文件）都会记录错误并将整个结果判为不可判定。当前没有静默忽略列表；如果后续需要忽略文档或生成文件，应增加显式且可审计的范围/排除配置。
@@ -180,7 +245,7 @@ Cobertura 解析只使用 `System.Xml`，禁用 DTD 和外部实体解析，读�
 
 1. `buildSha` 是完整 commit SHA，且等于 source 引用解析出的实际 SHA；
 2. target 实际 SHA、比较基线 SHA（GitHub 为 `merge_base_commit.sha`，GitLab 为固定 target SHA）完整且可验证；
-3. provider、repository、source、target 完整且合法；
+3. provider、repository 完整，且 PR 已解析或 source、target 合法；
 4. Git diff 完整、没有分页/截断/缺 patch，且响应 SHA 与固定请求 SHA 一致；
 5. Cobertura 非空、没有解析/路径错误，所有有新增行的 diff 文件都精确映射；
 6. 至少有一个可执行变更行，且存在独立的可信构建来源证明。
@@ -217,6 +282,7 @@ Cobertura 解析只使用 `System.Xml`，禁用 DTD 和外部实体解析，读�
   "changedLines": 4,
   "coveredChangedLines": 2,
   "uncoveredChangedLines": 2,
+  "observedCoverageRate": 0.5,
   "coverageRate": null,
   "coverageRateUnit": "ratio",
   "unmappedCoverageFiles": [],
@@ -278,8 +344,6 @@ Webhook 与 Git API 同样禁用重定向；webhook URL 默认必须为 HTTPS，
 | `COVERAGE_STORAGE_ROOT` | 本地文件存储根目录 |
 | `COVERAGE_S3_ENDPOINT` / `COVERAGE_S3_BUCKET` / `COVERAGE_S3_REGION` / `COVERAGE_S3_ACCESS_KEY_ID` / `COVERAGE_S3_SECRET_ACCESS_KEY` | S3 兼容存储必填配置；全部设置后启用 `S3ArtifactStore` |
 | `COVERAGE_S3_PREFIX` / `COVERAGE_S3_ADDRESSING_STYLE` / `COVERAGE_S3_SESSION_TOKEN` / `COVERAGE_S3_ALLOW_INSECURE_LOOPBACK_HTTP` | S3 可选配置 |
-| `COVERAGE_DISPATCHER_API_KEY` | 入站 `X-API-Key` 密钥；空则不鉴权 |
-| `COVERAGE_UPLOAD_API_KEY` | sidecar 侧上传密钥，与 dispatcher 密钥匹配时对接 |
 | `COVERAGE_PATH_PREFIX` | 默认 Cobertura 路径前缀 |
 | `COVERAGE_MAX_UPLOAD_BYTES` | 上传文件大小上限，默认 50 MiB |
 | `COVERAGE_ALLOW_INSECURE_LOOPBACK_HTTP` | 仅本地联调允许回环 HTTP 出站 |
@@ -289,6 +353,16 @@ Webhook 与 Git API 同样禁用重定向；webhook URL 默认必须为 HTTPS，
 | `COVERAGE_GIT_TIMEOUT_SECONDS` / `COVERAGE_MAX_GIT_RESPONSE_BYTES` | Git 请求限制 |
 | `COVERAGE_NOTIFY_*` | 各通知渠道开关和参数，详见上节 |
 
+## 可重复的本地验证
+
+在仓库根目录执行以下命令。烟测用 Python 3 标准库在回环端口模拟 GitHub，启动真实 Dispatcher 并在上传后重启，覆盖按构建选择、已合并 PR、旧快照补绑和错误路径等情况。
+
+```bash
+dotnet build Coverage.sln
+dotnet test Coverage.sln --no-build
+python3 tests/dispatcher_smoke.py src/Coverage.Dispatcher/bin/Debug/net10.0/Coverage.Dispatcher.dll
+```
+
 ## 手工验证
 
 先构建项目：
@@ -297,16 +371,15 @@ Webhook 与 Git API 同样禁用重定向；webhook URL 默认必须为 HTTPS，
 dotnet build src/Coverage.Dispatcher/Coverage.Dispatcher.csproj
 ```
 
-选择一个终端启动服务（以下示例使用本地回环地址和 API key）：
+选择一个终端启动服务（以下示例使用本地回环地址）：
 
 ```bash
 cd src/Coverage.Dispatcher
 export COVERAGE_STORAGE_ROOT=/tmp/coverage-dispatcher-data
-export COVERAGE_DISPATCHER_API_KEY='local-test-key'
 dotnet run --urls http://127.0.0.1:5080
 ```
 
-健康检查可匿名访问：
+健康检查：
 
 ```bash
 curl -fsS http://127.0.0.1:5080/health
@@ -316,7 +389,6 @@ curl -fsS http://127.0.0.1:5080/health
 
 ```bash
 export DISPATCHER_URL=http://127.0.0.1:5080
-export DISPATCHER_API_KEY='local-test-key'
 export REPOSITORY='OWNER/REPO'
 export SOURCE_REF='feature/coverage-demo'
 export TARGET_REF='main'
@@ -324,9 +396,8 @@ export BUILD_SHA='<40位完整source commit SHA>'
 
 RUN_ID=$(
   curl -fsS -X POST "$DISPATCHER_URL/api/coverage/ingest" \
-    -H "X-API-Key: $DISPATCHER_API_KEY" \
     -F "file=@fixtures/cobertura.xml" \
-    -F "serviceUk=coverage-sample-api" \
+    -F "serviceUk=coverage-sample" \
     -F "reportType=incremental" \
     -F "env=dev" \
     -F "instanceId=local-1" \
@@ -338,22 +409,47 @@ RUN_ID=$(
     -F "buildSha=$BUILD_SHA" \
     -F "issueKey=TASK-123" \
     -F 'pathPrefix=C:\agent\_work\1\s' \
-    -F "repositoryToken=<可选，不会落盘>" |
+    -F "repositoryToken=${GITHUB_TOKEN:-}" |
   sed -E 's/.*"runId":"([a-f0-9]+)".*/\1/'
 )
 
-curl -fsS -X POST "$DISPATCHER_URL/api/coverage/runs/$RUN_ID/compare" \
-  -H "X-API-Key: $DISPATCHER_API_KEY"
+curl -fsS -X POST "$DISPATCHER_URL/api/coverage/runs/$RUN_ID/compare"
 
-curl -fsS "$DISPATCHER_URL/api/coverage/runs/$RUN_ID" \
-  -H "X-API-Key: $DISPATCHER_API_KEY"
+curl -fsS "$DISPATCHER_URL/api/coverage/runs/$RUN_ID"
 
-curl -fsS "$DISPATCHER_URL/api/coverage/runs/$RUN_ID/report.html" \
-  -H "X-API-Key: $DISPATCHER_API_KEY" \
-  -o /tmp/coverage-dispatcher-report.html
+curl -fsS "$DISPATCHER_URL/api/coverage/runs/$RUN_ID/report.html" -o /tmp/coverage-dispatcher-report.html
 ```
 
 `fixtures/unified.diff` 是对应的 unified diff 样例，用于描述新增/修改行提取和删除行排除的预期：其中 `GreetingService.cs` 的第 8、9 行和新增的 `HealthText.cs` 第 5 行是示例可执行变更行。仓库自带的 `fixtures/cobertura.xml` 精确映射这些路径，并演示 Windows 路径、`/src/`、`/app/` 前缀。
+
+## Docker 部署和大容量挂载
+
+将仓库根目录的 [docker-compose.dispatcher.yml](../../docker-compose.dispatcher.yml) 放到内网服务器。该文件只运行已发布镜像。先在 [GitHub Actions](../../README.md#github-actions) 完成发布，使用运行摘要中给出的 `COVERAGE_DISPATCHER_IMAGE`，或将下面示例中的版本替换为实际发布的标签。存储目录映射到容器内的 `/var/lib/coverage-dispatcher`。
+
+```bash
+export COVERAGE_DISPATCHER_IMAGE=18790997531/coverage-dispatcher:1.0.0
+export COVERAGE_STORAGE_ROOT_DIR=/mnt/coverage-dispatcher
+# 按需预先通过部署环境注入只读 GITHUB_TOKEN
+docker compose -f docker-compose.dispatcher.yml pull
+docker compose -f docker-compose.dispatcher.yml up -d --no-build
+```
+
+先确认大盘已经挂载且目录可写，避免文件落到系统盘。Dispatcher 面向内网提供服务，所有入口均免鉴权，任何能连通它的人都可以上传、比较、查询和下载。Compose 默认只绑定宿主机 `127.0.0.1:8080`；需要从内网其他主机访问时，将 `COVERAGE_DISPATCHER_BIND` 设为宿主机内网 IP，并通过防火墙或反向代理限制来源。不要直接暴露到公网。业务容器中的 `127.0.0.1` 指向自身。
+
+未设置 `COVERAGE_STORAGE_ROOT_DIR` 时使用仓库根目录下的 `./coverage-data`。
+
+容器部署后的文件路径关系如下：
+
+```text
+宿主机  /mnt/coverage-dispatcher/runs/{runId}/coverage.xml
+容器内  /var/lib/coverage-dispatcher/runs/{runId}/coverage.xml
+```
+
+健康检查：
+
+```bash
+curl -fsS http://127.0.0.1:8080/health
+```
 
 当前内置的 `UnconfiguredBuildProvenanceVerifier` 会让上述真实端到端结果保持 `status: "undetermined"`、`trusted: false`、`coverageRate: null`，并在 `errors` 中说明缺少独立可信构建证明；这是有意采用的 fail-closed 行为。若需要验证可信覆盖率，必须在集成部署中提供经过验证的 `IBuildProvenanceVerifier` 实现并替换 `Program.cs` 中的注册。
 

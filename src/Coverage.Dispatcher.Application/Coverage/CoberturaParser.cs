@@ -182,7 +182,8 @@ public sealed class CoberturaParser
     public async Task<CoberturaParseResult> ParseAsync(
         Stream coverageStream,
         string? pathPrefix,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string repositorySubdirectory = "")
     {
         var errors = new List<string>();
         var unmappedFiles = new HashSet<string>(StringComparer.Ordinal);
@@ -234,6 +235,8 @@ public sealed class CoberturaParser
                         }
                         else
                         {
+                            if (repositorySubdirectory.Length > 0)
+                                normalized = $"{repositorySubdirectory}/{normalized}";
                             currentFile = normalized;
                             currentClassDepth = reader.Depth;
                             if (!rawFiles.ContainsKey(normalized))

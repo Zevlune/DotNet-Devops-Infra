@@ -14,6 +14,32 @@
 
 因此基础镜像只负责提供 `dotnet-coverage` 和 `Coverage.Sidecar.dll`。业务 `Dockerfile` 复制 CI 生成的 `start.sh`，由它负责启动两个进程。最终 HTML 由 Coverage.Dispatcher 生成。
 
+## 本地上传联调
+
+从仓库根目录执行。使用独立的镜像标签和 Compose 项目，三个端口只供本机调用。无需 GitHub 令牌或构建 SHA。
+
+```bash
+docker build -f dockerimage/Dockerfile -t dotnet-runtime-coverage:upload-local .
+docker compose -f docker-compose.upload.yml up -d --build
+curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:5080/health
+python3 demo/coverage-sample/scripts/upload-snapshot.py REQ-123
+```
+
+脚本调用示例业务、触发 Sidecar、查询 Dispatcher，并检查下载的 XML。想单独触发上传时可直接执行以下请求。
+
+```bash
+curl -fsS http://127.0.0.1:6200/coverage \
+  -H 'Content-Type: application/json' \
+  -d '{"serviceUk":"coverage-sample","env":"demo","reportType":"incremental","issueKey":"REQ-123"}'
+```
+
+- 业务容器中的 Sidecar 通过 `http://dispatcher:8080/api/coverage/ingest` 固定上传，调用方无需传入地址。Dispatcher 面向内网提供服务，所有入口均免鉴权，任何能连通它的人都可以上传、比较、查询和下载。
+- 用返回的 `runId` 访问 `http://127.0.0.1:8080/api/coverage/runs/{runId}/coverage.xml`。宿主机默认文件路径为仓库根目录的 `coverage-data/runs/{runId}/coverage.xml`，可通过 `COVERAGE_STORAGE_ROOT_DIR` 改为大盘目录。
+- 上传成功后的状态为 `received`，不会自动发起 Git 对比。未传构建 SHA 时保留 runId，后续按 runId 补绑。
+- 结束联调可执行 `docker compose -f docker-compose.upload.yml down`。XML 仍保留在挂载目录。
+
+下文介绍单独运行 demo 并接入外部 Dispatcher 的方式。
+
 ## 项目结构
 
 ```text
@@ -112,57 +138,29 @@ curl -fsS http://localhost:5080/greet/Alice
 
 ## 5. 生成并上传覆盖率快照
 
-保持容器运行，然后执行脚本：
+要接入 Dispatcher，启动 demo 前请设置 `COVERAGE_BUILD_SHA` 为业务镜像构建时的完整提交号，并把 `COVERAGE_UPLOAD_URL` 设为业务容器能访问的完整上传地址。配置后该地址是唯一允许的上传目标，请求可省略 `uploadUrl`；未配置时须在请求中提供完整上传地址。更新环境变量后执行 `docker compose up -d`，再发起业务请求。更新 Sidecar 代码后，需要按第 1、2 步依次重建基础镜像和 demo 镜像。
+
+在调用过业务接口后触发采集。下面显式传入与配置一致的完整地址，也可以省略 `uploadUrl`。
 
 ```bash
-./scripts/generate-report.sh
-```
-
-脚本执行快照步骤：
-
-1. 通过 `docker compose exec` 在业务容器内触发 `dotnet-coverage snapshot`，把当前 session 的 Cobertura 快照写到 `/coverage/coverage.snapshot.cobertura.xml`。
-2. 调用 Sidecar `/coverage` 时传入完整 `uploadUrl`，将 Cobertura 快照上传到 Coverage.Dispatcher。
-
-脚本实际执行的核心命令等价于：
-
-```bash
-docker compose exec -T api \
-  dotnet-coverage snapshot \
-  --output /coverage/coverage.snapshot.cobertura.xml \
-  coverage-sample
-
-curl -X POST http://localhost:6200/coverage \
+curl -fsS http://127.0.0.1:6200/coverage \
   -H 'Content-Type: application/json' \
-  -d '{"uploadUrl":"https://example.com/coverage-snapshot","serviceUk":"coverage-sample","env":"demo","reportType":"incremental","timeoutSeconds":120}'
+  -d '{"uploadUrl":"https://coverage.example.com/api/coverage/ingest","serviceUk":"coverage-sample","env":"dev","reportType":"incremental","issueKey":"REQ-123"}'
 ```
 
-`snapshot` 必须连接业务容器内部的采集 session，因此要在运行中的业务容器里执行。随后可以在宿主机看到：
-
-```text
-coverage/coverage.snapshot.cobertura.xml
-coverage/coverage.snapshot.cobertura.xml
-```
-
-## 使用内置 sidecar 上传快照
-
-demo 的 `/app/start.sh` 会在业务应用所在容器内启动 Sidecar。demo 将 sidecar 端口映射到宿主机回环地址，配置上传接收服务后可联调：
+快照临时存放在容器 `/coverage/snapshots/`，对应宿主机 `demo/coverage-sample/coverage/snapshots/`。上传成功后会清理该临时文件。Dispatcher 返回的 `runId` 用于找到持久化的 XML 和生成报告。查看实际挂载源目录可执行以下命令。
 
 ```bash
-export SERVICEUK=coverage-sample
-export ENV=demo
-docker compose up -d
-curl -X POST http://localhost:6200/coverage \
-  -H 'Content-Type: application/json' \
-  -d '{"uploadUrl":"https://example.com/coverage-snapshot","serviceUk":"coverage-sample","env":"demo","reportType":"full","timeoutSeconds":120}'
+docker inspect "$(docker compose ps -q api)" --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}'
 ```
 
-Sidecar 固定监听容器内 `0.0.0.0:6200`，容器内业务应用通过 `http://127.0.0.1:6200/coverage` 调用；不需要单独启动 Sidecar 容器。完整配置见 `../../src/Coverage.Sidecar/README.md`。
+如果只想查看本地 XML，执行 `./scripts/generate-report.sh`，输出在 `coverage/coverage.snapshot.cobertura.xml`。这个脚本单独调用采集工具，不发起上传。
 
 ## 6. 获取 HTML 报告
 
-调用 `/coverage` 时传入 `uploadUrl` 后，sidecar 会返回 Dispatcher 的 `runId`。随后由 Dispatcher 显式执行 compare，并通过 `GET /api/coverage/runs/{runId}/report.html` 返回最终 HTML 报告。
+按 [Dispatcher 操作说明](../../src/Coverage.Dispatcher/README.md) 将相同的 `issueKey`、`serviceUk` 和 `env` 连同仓库与 PR 号提交到 `POST /api/coverage/compare`。本 demo 的构建上下文是仓库子目录，需要设置 `repositorySubdirectory` 为 `demo/coverage-sample`。通过返回的 `reportUrl` 下载 HTML。
 
-最终报告会包含变更代码覆盖率；xUnit 测试运行在宿主机测试进程中，不会自动计入容器内的 runtime coverage，它用于验证业务类本身。
+宿主机的 xUnit 测试不会计入容器内的采集 session。
 
 停止并清理容器：
 
@@ -170,7 +168,7 @@ Sidecar 固定监听容器内 `0.0.0.0:6200`，容器内业务应用通过 `http
 docker compose down
 ```
 
-`docker compose down` 会让 `/app/start.sh` 停止业务进程和 Sidecar，并按 `DOTNET_COVERAGE_OUTPUT` 写出最终文件 `coverage/coverage.cobertura.xml`。快照文件在容器停止前仍然可用。
+`docker compose down` 会让 `/app/start.sh` 停止业务进程和 Sidecar，并按 `DOTNET_COVERAGE_OUTPUT` 写出最终文件 `coverage/coverage.cobertura.xml`。通过脚本单独生成的 XML 会保留在宿主机挂载目录。
 
 ## 环境变量说明
 

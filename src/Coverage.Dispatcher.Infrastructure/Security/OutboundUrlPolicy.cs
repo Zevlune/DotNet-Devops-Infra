@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using Microsoft.Extensions.Configuration;
 
@@ -46,6 +47,21 @@ public sealed class OutboundUrlPolicy(IConfiguration configuration)
         var candidate =
             $"{prefix}/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/commits/" +
             Uri.EscapeDataString(reference);
+        return ValidateDerivedUri(baseUri, candidate);
+    }
+
+    public static Uri BuildGitHubPullRequestUri(Uri baseUri, string repository, int number)
+    {
+        if (number <= 0)
+        {
+            throw new InvalidOperationException("GitHub pull request number must be positive.");
+        }
+
+        var (owner, repo) = SplitGitHubRepository(repository);
+        var prefix = BasePrefix(baseUri);
+        var candidate =
+            $"{prefix}/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/pulls/" +
+            number.ToString(CultureInfo.InvariantCulture);
         return ValidateDerivedUri(baseUri, candidate);
     }
 

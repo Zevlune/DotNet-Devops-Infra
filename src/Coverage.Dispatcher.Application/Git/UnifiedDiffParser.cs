@@ -5,12 +5,9 @@ namespace Coverage.Dispatcher.Application;
 
 public sealed partial class UnifiedDiffParser
 {
-    [GeneratedRΩegex(@"^@@ -(?<oldStart>\d+)(?:,(?<oldCount>\d+))? \+(?<newStart>\d+)(?:,(?<newCount>\d+))? @@(?: .*)?$",
+    [GeneratedRegex(@"^@@ -(?<oldStart>\d+)(?:,(?<oldCount>\d+))? \+(?<newStart>\d+)(?:,(?<newCount>\d+))? @@(?: .*)?$",
         RegexOptions.CultureInvariant)]
-    public static Regex HunkHeaderRegex()
-    {
-        throw new NotImplementedException();
-    }
+    public static partial Regex HunkHeaderRegex();
 
     public ParsedFilePatch ParseFilePatch(string repositoryPath, string? patch)
     {
