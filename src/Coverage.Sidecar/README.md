@@ -21,6 +21,9 @@
 | 环境变量 | 必填 | 说明 |
 | --- | --- | --- |
 | `COVERAGE_SIDECAR_ENABLED` | 否 | 默认 `1`；设为 `0` 不启动 sidecar。关闭覆盖率时也不会启动 sidecar。 |
+| `COVERAGE_UPLOAD_URL` | 否 | 配置后作为默认且唯一允许的上传地址，调用方可省略 `uploadUrl`；未配置时请求必须提供完整上传地址。 |
+| `COVERAGE_BUILD_SHA` | 否 | 非空时优先作为上传的 `buildSha`；与请求中的非空 `buildSha` 冲突（忽略大小写比较）时拒绝请求。 |
+
 Sidecar 固定监听 `0.0.0.0:6200`，不通过环境变量配置监听 IP 或端口。
 快照文件固定写入 `/coverage/snapshots`，不通过环境变量配置目录。整个快照及上传操作的超时时间通过请求字段 `timeoutSeconds` 传入，默认 120 秒。
 
@@ -35,21 +38,33 @@ POST /coverage
 
 ```json
 {
-  "uploadUrl": "https://example.com/coverage-snapshot",
-  "serviceUk": "coverage-sample-api",
+  "uploadUrl": "https://coverage.example.com/api/coverage/ingest",
+  "serviceUk": "coverage-sample",
   "env": "demo",
   "reportType": "incremental",
-  "timeoutSeconds": 120
+  "timeoutSeconds": 120,
+  "issueKey": "TASK-123",
+  "buildSha": "0123456789abcdef0123456789abcdef01234567"
 }
 ```
 
-`uploadUrl` 是本次报告的完整 multipart 上传地址，必须是 HTTP 或 HTTPS 绝对 URL。`serviceUk` 必须与业务启动时 `dotnet-coverage collect --session-id` 使用的值一致，`env` 是本次报告的环境标识。`timeoutSeconds` 必须大于 0，未提供时默认为 120 秒。Sidecar 不在启动时配置这些业务参数，也不会拼接或修改 `uploadUrl`。`reportType` 支持 `auto`、`full`、`incremental`；未提供时默认为 `Full`。Sidecar 不接收 Git、构建、工单或路径映射参数。
+配置了 `COVERAGE_UPLOAD_URL` 时，请求可省略 `uploadUrl`，也可显式传入相同地址；未配置时必须提供完整 HTTP 或 HTTPS 上传地址。`serviceUk` 必须与业务启动时 `dotnet-coverage collect --session-id` 使用的值一致，`env` 是本次报告的环境标识。`timeoutSeconds` 必须大于 0，未提供时默认为 120 秒。Sidecar 不会拼接或修改 `uploadUrl`。`reportType` 支持 `auto`、`full`、`incremental`；未提供时默认为 `Full`。
 
-Sidecar 当前上传的 multipart 字段为：`file`、`serviceUk`、`reportType`、`env`、`fileName`。Sidecar 不要求业务项目使用固定的环境变量名。Dispatcher 返回 JSON `runId` 时，sidecar 会在响应中透传。
+`issueKey` 可选。Sidecar 会去除其首尾空白；空值或仅空白按未提供处理，去除空白后超过 512 个字符时返回 HTTP 400。解析后非空时，以同名 multipart 字段上传。
+
+`buildSha` 可选，Sidecar 会去除首尾空白。`COVERAGE_BUILD_SHA` 非空时优先使用该环境变量：如果请求也提供了非空 `buildSha`，两者必须忽略大小写一致，否则返回 HTTP 400；环境变量为空时使用请求中去除空白后的值；两者都为空时不发送该字段。最终解析出的非空 `buildSha` 必须恰好是 40 或 64 位 ASCII 十六进制字符，否则返回 HTTP 400。
+
+Sidecar 上传的 multipart 字段为：`file`、`serviceUk`、`reportType`、`env`、`fileName`，以及解析后非空时才发送的 `issueKey` 和 `buildSha`。Sidecar 不要求业务项目使用固定的环境变量名。上传到 `/api/coverage/ingest` 时，Sidecar 要求接收端返回 2xx 和 JSON 中有效的 32 位十六进制 `runId`，然后才清理本地快照并透传 runId。缺失或无效的回执会返回 502，并保留 XML。
 
 Git 仓库访问令牌应由 dispatcher 管理，不要配置到 sidecar 或放进报告元数据。`buildSha` 是构建流水线提供的声明，不是镜像来源证明；需要可信构建元数据才能独立核实实际运行的代码版本。
 
-其中 `reportType` 是上传元数据；无论哪种类型，sidecar 都生成当前 session 的累计快照，不会清除已有计数。分支差异分析和 HTML 报告由接收端完成。
+其中 `reportType` 只是上传元数据；无论 `auto`、`full` 还是 `incremental`，sidecar 都只生成当前 session 的累计快照，不提供也不执行 reset、clear 或删除基线数据。分支差异分析和 HTML 报告由接收端完成。
+
+## 上传地址约束
+
+设置 `COVERAGE_UPLOAD_URL` 后，Sidecar 只允许上传到该固定地址。请求中省略 `uploadUrl` 时使用该地址；显式提供时，协议、主机、端口、路径和查询参数必须完全匹配，且不能带用户信息或 URL 片段。地址不匹配会在采集前返回 400。上传禁止自动重定向。
+
+未设置 `COVERAGE_UPLOAD_URL` 时，请求必须提供完整上传地址。请限制 6200 端口的访问范围。
 
 成功返回：
 
@@ -57,9 +72,12 @@ Git 仓库访问令牌应由 dispatcher 管理，不要配置到 sidecar 或放�
 {
   "success": true,
   "fileName": "coverage-20261217093000123-....xml",
-  "sessionId": "coverage-sample-api"
+  "sessionId": "coverage-sample",
+  "runId": "0123456789abcdef0123456789abcdef"
 }
 ```
+
+使用返回的 `runId` 可以在 Dispatcher 下载原始文件。Dispatcher 面向内网提供服务，所有入口均免鉴权，任何能连通它的人都可以上传、比较、查询和下载。也可按需求、服务、环境和 GitHub PR 生成增量报告，详见 [Dispatcher 操作说明](../Coverage.Dispatcher/README.md)。
 
 ## 容器部署
 
@@ -112,11 +130,11 @@ docker compose up -d --build
 curl http://localhost:5080/greet/Alice
 curl -X POST http://localhost:6200/coverage \
   -H 'Content-Type: application/json' \
-  -d '{"uploadUrl":"https://example.com/coverage-snapshot","serviceUk":"coverage-sample-api","env":"demo","reportType":"incremental","timeoutSeconds":120}'
+  -d '{"uploadUrl":"https://coverage.example.com/api/coverage/ingest","serviceUk":"coverage-sample","env":"demo","reportType":"incremental","timeoutSeconds":120,"issueKey":"TASK-123","buildSha":"0123456789abcdef0123456789abcdef01234567"}'
 ```
 
-demo 的 `start.sh` 使用 `SERVICEUK` 和 `ENV` 作为示例变量；接入其他业务时可以使用项目自己的变量名，只要请求中的 `serviceUk` 与采集进程的 session ID 一致即可。`localhost` 在容器内指容器自身；上传地址需要使用容器网络中可达的主机名。
+本地快速验证可用[上传联调配置](../../demo/coverage-sample/README.md#本地上传联调)。单独运行 demo 的 `docker-compose.yml` 暴露 `COVERAGE_UPLOAD_URL` 和 `COVERAGE_BUILD_SHA`，默认值均为空；`SERVICEUK` 默认保持为 `coverage-sample`，`start.sh` 使用 `SERVICEUK` 和 `ENV` 作为示例变量。配置 `COVERAGE_UPLOAD_URL` 后，请求可省略 `uploadUrl`，也可显式传入相同地址；未配置时须在请求中提供完整上传地址。接入其他业务时可以使用项目自己的变量名，只要请求中的 `serviceUk` 与采集进程的 session ID 一致即可。`localhost` 在容器内指容器自身；上传地址需要使用容器网络中可达的主机名。
 
 一次只处理一个快照请求，并发请求返回 HTTP 409。参数错误返回 400，快照或上传失败返回 502；失败时保留已生成的快照并在 sidecar 日志中记录路径。可查看日志并手动处理保留文件，当前版本不会自动重试上传。
 
-`GET /health` 只表示 sidecar 进程可响应，不检查业务 session 或上传服务的可用性。Sidecar 固定监听 `0.0.0.0:6200`，不提供 API key 校验。
+`GET /health` 只表示 sidecar 进程可响应，不检查业务 session 或上传服务的可用性。Sidecar 固定监听 `0.0.0.0:6200`，应在容器或网络层限制调用方访问。

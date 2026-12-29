@@ -1,0 +1,18 @@
+name: coverage-dispatcher
+
+services:
+  dispatcher:
+    image: "${COVERAGE_DISPATCHER_IMAGE:?Set COVERAGE_DISPATCHER_IMAGE to the published Dispatcher tag or digest}"
+    ports:
+      - "${COVERAGE_DISPATCHER_BIND:-127.0.0.1}:8080:8080"
+    environment:
+      ASPNETCORE_URLS: "http://0.0.0.0:8080"
+      COVERAGE_STORAGE_ROOT: "/var/lib/coverage-dispatcher"
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+      GITHUB_API_BASE: "${GITHUB_API_BASE:-https://api.github.com}"
+      GITHUB_API_ALLOWED_HOSTS: "${GITHUB_API_ALLOWED_HOSTS:-}"
+      COVERAGE_PATH_PREFIX: "${COVERAGE_PATH_PREFIX:-}"
+      COVERAGE_MAX_UPLOAD_BYTES: "${COVERAGE_MAX_UPLOAD_BYTES:-52428800}"
+    volumes:
+      - "${COVERAGE_STORAGE_ROOT_DIR:-./coverage-data}:/var/lib/coverage-dispatcher"
+    restart: unless-stopped

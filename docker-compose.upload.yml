@@ -1,0 +1,29 @@
+name: coverage-upload
+
+services:
+  dispatcher:
+    build:
+      context: .
+      dockerfile: src/Coverage.Dispatcher/Dockerfile
+    image: coverage-dispatcher:upload-local
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - "${COVERAGE_STORAGE_ROOT_DIR:-./coverage-data}:/var/lib/coverage-dispatcher"
+
+  api:
+    extends:
+      file: demo/coverage-sample/docker-compose.yml
+      service: api
+    image: coverage-sample-api:upload-local
+    build:
+      args:
+        RUNTIME_IMAGE: dotnet-runtime-coverage:upload-local
+    depends_on:
+      - dispatcher
+    ports: !override
+      - "127.0.0.1:5080:8080"
+      - "127.0.0.1:6200:6200"
+    environment:
+      COVERAGE_UPLOAD_URL: "http://dispatcher:8080/api/coverage/ingest"
+      DOTNET_COVERAGE_OUTPUT: "/coverage/coverage.upload.cobertura.xml"

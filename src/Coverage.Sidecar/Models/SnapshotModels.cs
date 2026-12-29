@@ -11,11 +11,13 @@ public enum SnapshotReportType
 }
 
 public sealed record SnapshotRequest(
-    string UploadUrl,
+    string? UploadUrl,
     string ServiceUk,
     string Env,
     SnapshotReportType ReportType = SnapshotReportType.Full,
-    int? TimeoutSeconds = null);
+    int? TimeoutSeconds = null,
+    string? IssueKey = null,
+    string? BuildSha = null);
 
 public sealed record SnapshotResponse(bool Success, string FileName, string SessionId, string? RunId);
 

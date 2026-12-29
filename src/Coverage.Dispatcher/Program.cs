@@ -1,7 +1,5 @@
 using System.Globalization;
 using System.Net;
-using System.Security.Cryptography;
-using System.Text;
 using Coverage.Dispatcher.Adapters;
 using Coverage.Dispatcher.Application;
 using Coverage.Dispatcher.Infrastructure;
@@ -48,29 +46,6 @@ builder.Services.AddHttpClient(WebhookHttpSupport.HttpClientName)
     .ConfigurePrimaryHttpMessageHandler(CreateOutboundHandler);
 
 var app = builder.Build();
-
-var configuredApiKey = app.Configuration["COVERAGE_DISPATCHER_API_KEY"];
-var apiKeyRequired = !string.IsNullOrWhiteSpace(configuredApiKey);
-app.Use(async (context, next) =>
-{
-    if (apiKeyRequired && context.Request.Path.StartsWithSegments("/api/coverage"))
-    {
-        var suppliedApiKey = context.Request.Headers["X-API-Key"].ToString();
-        if (!ApiKeysMatch(configuredApiKey!, suppliedApiKey))
-        {
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            context.Response.Headers.WWWAuthenticate = "X-API-Key";
-            await context.Response.WriteAsJsonAsync(new
-            {
-                success = false,
-                message = "A valid X-API-Key header is required."
-            });
-            return;
-        }
-    }
-
-    await next();
-});
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
@@ -142,17 +117,59 @@ app.MapPost("/api/coverage/ingest", async (
     }
 });
 
-app.MapPost("/api/coverage/runs/{runId}/compare", async (
-    string runId,
+app.MapPost("/api/coverage/compare", Compare);
+app.MapPost("/api/coverage/runs/{runId}/compare", Compare);
+
+static async Task<IResult> Compare(
+    HttpRequest request,
     CoverageRunService service,
-    ILogger<CoverageRunService> logger) =>
+    ILogger<CoverageRunService> logger)
 {
+    var runId = request.RouteValues["runId"] as string;
     try
     {
-        var response = await service.CompareAsync(runId, CancellationToken.None);
+        CompareRequest? comparisonRequest = null;
+        if (request.HttpContext.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody == true)
+        {
+            if (!request.HasJsonContentType())
+            {
+                return Results.BadRequest(new
+                {
+                    success = false,
+                    message = "Compare request body must use application/json."
+                });
+            }
+
+            comparisonRequest = await request.ReadFromJsonAsync<CompareRequest>(request.HttpContext.RequestAborted);
+            if (comparisonRequest is null)
+            {
+                return Results.BadRequest(new
+                {
+                    success = false,
+                    message = "Compare request body must be a JSON object."
+                });
+            }
+        }
+
+        var response = await service.CompareAsync(
+            runId,
+            comparisonRequest,
+            request.HttpContext.RequestAborted);
         return response is null
             ? Results.NotFound(new { success = false, message = "Coverage run was not found." })
             : Results.Ok(response);
+    }
+    catch (System.Text.Json.JsonException)
+    {
+        return Results.BadRequest(new
+        {
+            success = false,
+            message = "Compare request body contains invalid JSON."
+        });
+    }
+    catch (IngestValidationException exception)
+    {
+        return Results.BadRequest(new { success = false, message = exception.Message });
     }
     catch (RunComparisonConflictException exception)
     {
@@ -167,7 +184,7 @@ app.MapPost("/api/coverage/runs/{runId}/compare", async (
             "Coverage comparison failed. Check dispatcher logs.",
             statusCode: StatusCodes.Status500InternalServerError);
     }
-});
+}
 
 app.MapGet("/api/coverage/runs/{runId}", async (
     string runId,
@@ -197,6 +214,23 @@ app.MapGet("/api/coverage/runs/{runId}/report.html", async (
     return Results.Stream(stream, "text/html; charset=utf-8");
 });
 
+app.MapGet("/api/coverage/runs/{runId}/coverage.xml", async (
+    string runId,
+    HttpContext context,
+    CoverageRunService service,
+    CancellationToken cancellationToken) =>
+{
+    var stream = await service.OpenCoverageAsync(runId, cancellationToken);
+    if (stream is null)
+    {
+        return Results.NotFound();
+    }
+
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["Cache-Control"] = "no-store";
+    return Results.Stream(stream, "application/xml", fileDownloadName: "coverage.xml");
+});
+
 app.Run();
 
 static SocketsHttpHandler CreateOutboundHandler() => new()
@@ -216,13 +250,6 @@ static long ReadPositiveLong(string? value, long fallback)
         out var parsed) && parsed > 0
         ? parsed
         : fallback;
-}
-
-static bool ApiKeysMatch(string expected, string supplied)
-{
-    var expectedHash = SHA256.HashData(Encoding.UTF8.GetBytes(expected));
-    var suppliedHash = SHA256.HashData(Encoding.UTF8.GetBytes(supplied));
-    return CryptographicOperations.FixedTimeEquals(expectedHash, suppliedHash);
 }
 
 static bool HasCompleteS3Configuration(IConfiguration configuration)

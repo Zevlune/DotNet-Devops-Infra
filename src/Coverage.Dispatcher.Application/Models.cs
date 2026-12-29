@@ -21,8 +21,25 @@ public static class RunStatuses
 
 public sealed record IngestResponse(string RunId, string Status);
 
-public sealed class RunMetadata
+public sealed class CompareRequest
 {
+    public string? ServiceUk { get; init; }
+    public string? Env { get; init; }
+    public int? PullRequestNumber { get; init; }
+    public string? Provider { get; init; }
+    public string? Repository { get; init; }
+    public string? Source { get; init; }
+    public string? Target { get; init; }
+    public string? BuildSha { get; init; }
+    public string? IssueKey { get; init; }
+    public string? RepositorySubdirectory { get; init; }
+    public string? PathPrefix { get; init; }
+    public string? RepositoryToken { get; init; }
+}
+
+public sealed record RunMetadata
+{
+    public int? PullRequestNumber { get; init; }
     public string RunId { get; init; } = "";
     public DateTimeOffset ReceivedAt { get; init; }
     public string ServiceUk { get; init; } = "";
@@ -36,6 +53,7 @@ public sealed class RunMetadata
     public string Repository { get; init; } = "";
     public string IssueKey { get; init; } = "";
     public string BuildSha { get; init; } = "";
+    public string RepositorySubdirectory { get; init; } = "";
     public string PathPrefix { get; init; } = "";
 }
 
@@ -58,6 +76,8 @@ public sealed record RunQueryResponse(
     string IssueKey,
     string BuildSha,
     string PathPrefix,
+    string RepositorySubdirectory,
+    int? PullRequestNumber,
     string? ReportUrl,
     CoverageComparisonResult? Result);
 
@@ -65,6 +85,11 @@ public sealed record UncoveredLine(string File, int Line, long Hits);
 
 public sealed record CoverageComparisonResult
 {
+    public string ServiceUk { get; init; } = "";
+    public string Env { get; init; } = "";
+    public int? PullRequestNumber { get; init; }
+    public GitPullRequest? PullRequest { get; init; }
+    public double? ObservedCoverageRate { get; init; }
     public string RunId { get; init; } = "";
     public string Status { get; init; } = RunStatuses.Undetermined;
     public bool Trusted { get; init; }

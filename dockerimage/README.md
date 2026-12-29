@@ -48,7 +48,7 @@ EXPOSE 8080
 CMD ["/app/start.sh"]
 ```
 
-`start.sh` 负责启动 `/opt/coverage-sidecar/Coverage.Sidecar.dll`，再使用 `dotnet-coverage collect` 启动业务 DLL。两个进程位于同一个容器中，因此 Sidecar 可以连接业务进程的 coverage session。Sidecar 固定监听容器内 `0.0.0.0:6200`，业务代码可调用 `POST http://127.0.0.1:6200/coverage` 生成并上传快照。上传地址和认证等配置见 `src/Coverage.Sidecar/README.md`。
+`start.sh` 负责启动 `/opt/coverage-sidecar/Coverage.Sidecar.dll`，再使用 `dotnet-coverage collect` 启动业务 DLL。两个进程位于同一个容器中，因此 Sidecar 可以连接业务进程的 coverage session。Sidecar 固定监听容器内 `0.0.0.0:6200`，业务代码可调用 `POST http://127.0.0.1:6200/coverage` 生成并上传快照。上传地址等配置见 `src/Coverage.Sidecar/README.md`。
 
 关闭 sidecar 但继续采集覆盖率：
 
@@ -87,7 +87,9 @@ environment:
 
 基础镜像只提供 `dotnet-coverage` 和 `Coverage.Sidecar`。业务启动脚本负责启动采集进程和 Sidecar。它不安装 `reportgenerator`，也不负责生成最终 HTML。
 
-`Coverage.Dispatcher` 接收快照后负责保存快照并生成后续报告。业务或 DevOps 在调用 `POST /coverage` 时传入本次报告的 `uploadUrl`、`serviceUk` 和 `env`，不要求业务项目使用固定的环境变量名。Sidecar 上传 `serviceUk`、`env`、`reportType` 和覆盖率文件。
+`Coverage.Dispatcher` 接收快照后负责保存快照并生成后续报告。Dispatcher 面向内网提供服务，所有入口均免鉴权，任何能连通它的人都可以上传、比较、查询和下载。业务或 DevOps 在调用 `POST /coverage` 时传入 `serviceUk` 和 `env`。Sidecar 可配置固定的 `COVERAGE_UPLOAD_URL`，配置后请求可省略 `uploadUrl`，也可显式传入相同地址；未配置时须传入完整上传地址。Sidecar 上传 `serviceUk`、`env`、`reportType` 和覆盖率文件。按需求生成报告时，请在请求中传入 `issueKey`，并由 CI 将业务构建的完整提交号注入 `COVERAGE_BUILD_SHA`，也可在请求里传 `buildSha`。更新 Sidecar 后，先重建基础镜像，再重建并发布业务镜像。
+
+快照上传成功后由 Dispatcher 持久化。CI 可通过 [Dispatcher 比较接口](../src/Coverage.Dispatcher/README.md) 传需求、服务、环境、仓库和 PR 号，重读同一份 XML 生成报告。
 
 `snapshot` 需要连接业务容器内的采集 session，因此必须由业务容器内的 Sidecar、应用内部受保护接口或受控的容器编排命令触发。不要把 Docker socket 暴露给 Web 服务。多副本须分别使用唯一 session 和 run 标识。
 

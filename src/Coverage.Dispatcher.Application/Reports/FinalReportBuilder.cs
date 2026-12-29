@@ -26,12 +26,14 @@ public sealed class FinalReportBuilder(IArtifactStore artifactStore)
     private static string BuildHtml(CoverageComparisonResult result)
     {
         var builder = new StringBuilder(8192);
+        var pullRequest = result.PullRequest;
+        var pullRequestNumber = result.PullRequestNumber ?? pullRequest?.Number;
         builder.AppendLine("<!doctype html>");
         builder.AppendLine("<html lang=\"zh-CN\">");
         builder.AppendLine("<head>");
         builder.AppendLine("  <meta charset=\"utf-8\">");
         builder.AppendLine("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-        builder.AppendLine("  <title>Coverage Dispatcher Report</title>");
+        builder.AppendLine("  <title>增量覆盖率报告</title>");
         builder.AppendLine("  <style>");
         builder.AppendLine("    :root { color-scheme: light; --ink:#1f2933; --muted:#52606d; --line:#d9e2ec; --ok:#0b6b45; --warn:#9c2e00; --bg:#f7f9fb; }");
         builder.AppendLine("    * { box-sizing: border-box; }");
@@ -45,6 +47,8 @@ public sealed class FinalReportBuilder(IArtifactStore artifactStore)
         builder.AppendLine("    .notice { margin:14px 0 0; padding:12px 14px; border-left:4px solid var(--warn); background:#fff4ed; color:#6b1d00; }");
         builder.AppendLine("    .summary { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin-top:14px; }");
         builder.AppendLine("    .metric { border:1px solid var(--line); background:#fff; padding:12px; border-radius:6px; }");
+        builder.AppendLine("    .metric.reference { border-color:#e7b89f; background:#fff7f2; }");
+        builder.AppendLine("    .metric.reference strong { color:var(--warn); }");
         builder.AppendLine("    .metric span { display:block; color:var(--muted); font-size:12px; }");
         builder.AppendLine("    .metric strong { display:block; margin-top:4px; font-size:20px; }");
         builder.AppendLine("    table { width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--line); }");
@@ -57,60 +61,85 @@ public sealed class FinalReportBuilder(IArtifactStore artifactStore)
         builder.AppendLine("</head>");
         builder.AppendLine("<body>");
         builder.AppendLine("<main>");
-        builder.AppendLine("  <h1>Coverage Dispatcher Report</h1>");
+        builder.AppendLine("  <h1>增量覆盖率报告</h1>");
         builder.Append("  <span class=\"badge ");
         builder.Append(result.Trusted ? "trusted" : "untrusted");
         builder.Append("\">");
         AppendEncoded(builder, result.Status);
-        builder.Append(result.Trusted ? " / trusted" : " / not trusted");
+        builder.Append(result.Trusted ? " / trusted / 可信" : " / not trusted / 不可信");
         builder.AppendLine("</span>");
 
         if (!result.Trusted)
         {
-            builder.AppendLine("  <p class=\"notice\">结果不可判定：本次比较不发布可信覆盖率，coverageRate 为 null。请处理下方 errors 后重试。</p>");
+            var message = result.ObservedCoverageRate.HasValue
+                ? "变更行覆盖率仅供参考。构建来源尚未通过独立验证，不能用于发布门禁。"
+                : "本次无法确定变更行覆盖率，请检查下方错误。";
+            builder.AppendLine($"  <p class=\"notice\">{message}</p>");
         }
 
-        builder.AppendLine("  <h2>Metadata</h2>");
+        builder.AppendLine("  <h2>比较范围</h2>");
         builder.AppendLine("  <table>");
-        AppendRow(builder, "Source", result.Source);
-        AppendRow(builder, "Target", result.Target);
-        AppendRow(builder, "Provider", result.Provider);
-        AppendRow(builder, "Repository", result.Repository);
-        AppendRow(builder, "Issue Key", result.IssueKey);
+        AppendRow(builder, "需求", result.IssueKey);
+        AppendRow(builder, "服务", result.ServiceUk);
+        AppendRow(builder, "环境", result.Env);
+        AppendRow(builder, "仓库", $"{result.Provider} / {result.Repository}");
+        if (pullRequestNumber.HasValue)
+            AppendRow(builder, "PR 编号", $"#{pullRequestNumber}");
+        if (pullRequest is not null)
+        {
+            AppendRow(builder, "PR 状态", pullRequest.Merged ? "已合并" : "未合并");
+            AppendRow(builder, "PR Head SHA", pullRequest.HeadSha);
+            AppendRow(builder, "PR Base SHA", pullRequest.BaseSha);
+            if (pullRequest.MergeCommitSha is not null)
+                AppendRow(builder, pullRequest.Merged ? "合并提交" : "测试合并提交", pullRequest.MergeCommitSha);
+        }
+        AppendRow(builder, "来源分支或引用", result.Source);
+        AppendRow(builder, "目标分支或引用", result.Target);
         AppendRow(builder, "Run ID", result.RunId);
-        AppendRow(builder, "Build SHA", result.BuildSha ?? "not provided");
-        AppendRow(builder, "Source SHA", result.SourceSha ?? "not resolved");
-        AppendRow(builder, "Target SHA", result.TargetSha ?? "not resolved");
-        AppendRow(builder, "Baseline SHA", result.BaselineSha ?? "not resolved");
-        AppendRow(builder, "Merge-base SHA", result.MergeBaseSha ?? "not provided by provider");
-        AppendRow(builder, "Build Provenance Verified", result.BuildProvenanceVerified ? "true" : "false");
-        AppendRow(builder, "Generated At", result.GeneratedAt.ToString("O", CultureInfo.InvariantCulture));
+        AppendRow(builder, "构建 SHA", result.BuildSha ?? "未提供");
+        AppendRow(builder, "实际比较源 SHA", result.SourceSha ?? "未解析");
+        AppendRow(builder, "实际比较目标 SHA", result.TargetSha ?? "未解析");
+        AppendRow(builder, "差异基线 SHA", result.BaselineSha ?? "未解析");
+        AppendRow(builder, "构建来源已验证", result.BuildProvenanceVerified ? "是" : "否");
+        AppendRow(builder, "生成时间", result.GeneratedAt.ToString("O", CultureInfo.InvariantCulture));
         builder.AppendLine("  </table>");
 
-        builder.AppendLine("  <h2>Change Coverage</h2>");
+        builder.AppendLine("  <h2>变更行覆盖率</h2>");
         builder.AppendLine("  <div class=\"summary\">");
-        AppendMetric(builder, "Changed files", result.ChangedFiles.Count.ToString(CultureInfo.InvariantCulture));
-        AppendMetric(builder, "Changed executable lines", result.ChangedLines.ToString(CultureInfo.InvariantCulture));
-        AppendMetric(builder, "Covered changed lines", result.CoveredChangedLines.ToString(CultureInfo.InvariantCulture));
-        AppendMetric(builder, "Uncovered changed lines", result.UncoveredChangedLines.ToString(CultureInfo.InvariantCulture));
-        AppendMetric(builder, "Change line coverage", FormatCoverageRate(result.CoverageRate));
+        AppendMetric(builder, "变更文件数", result.ChangedFiles.Count.ToString(CultureInfo.InvariantCulture));
+        AppendMetric(builder, "可执行变更行", result.ChangedLines.ToString(CultureInfo.InvariantCulture));
+        AppendMetric(builder, "已覆盖变更行", result.CoveredChangedLines.ToString(CultureInfo.InvariantCulture));
+        AppendMetric(builder, "未覆盖变更行", result.UncoveredChangedLines.ToString(CultureInfo.InvariantCulture));
+        AppendMetric(
+            builder,
+            "可信变更行覆盖率",
+            FormatTrustedCoverageRate(result));
+        if (!result.Trusted && result.ObservedCoverageRate.HasValue)
+        {
+            AppendMetric(
+                builder,
+                "变更行覆盖率（仅供参考）",
+                FormatCoverageRate(result.ObservedCoverageRate),
+                reference: true);
+        }
+
         builder.AppendLine("  </div>");
 
-        builder.AppendLine("  <h2>Changed Files</h2>");
-        AppendStringList(builder, result.ChangedFiles, "No changed files with added or modified lines.");
+        builder.AppendLine("  <h2>变更文件</h2>");
+        AppendStringList(builder, result.ChangedFiles, "没有新增或修改行。");
 
-        builder.AppendLine("  <h2>Uncovered Files</h2>");
-        AppendStringList(builder, result.UncoveredFiles, "No uncovered executable changed files.");
+        builder.AppendLine("  <h2>存在未覆盖行的文件</h2>");
+        AppendStringList(builder, result.UncoveredFiles, "无记录。");
 
-        builder.AppendLine("  <h2>Uncovered Lines</h2>");
+        builder.AppendLine("  <h2>未覆盖行</h2>");
         if (result.UncoveredLines.Count == 0)
         {
-            builder.AppendLine("  <p>No uncovered executable changed lines.</p>");
+            builder.AppendLine("  <p>无记录。</p>");
         }
         else
         {
             builder.AppendLine("  <table>");
-            builder.AppendLine("    <thead><tr><th>File</th><th>Line</th><th>Hits</th></tr></thead>");
+            builder.AppendLine("    <thead><tr><th>文件</th><th>行号</th><th>命中次数</th></tr></thead>");
             builder.AppendLine("    <tbody>");
             foreach (var line in result.UncoveredLines)
             {
@@ -127,13 +156,13 @@ public sealed class FinalReportBuilder(IArtifactStore artifactStore)
             builder.AppendLine("  </table>");
         }
 
-        builder.AppendLine("  <h2>Unmapped Coverage Files</h2>");
-        AppendStringList(builder, result.UnmappedCoverageFiles, "No unmapped coverage files.");
+        builder.AppendLine("  <h2>路径未匹配的文件</h2>");
+        AppendStringList(builder, result.UnmappedCoverageFiles, "无记录。");
 
-        builder.AppendLine("  <h2>Errors</h2>");
+        builder.AppendLine("  <h2>错误</h2>");
         if (result.Errors.Count == 0)
         {
-            builder.AppendLine("  <p>No errors.</p>");
+            builder.AppendLine("  <p>无错误。</p>");
         }
         else
         {
@@ -163,9 +192,19 @@ public sealed class FinalReportBuilder(IArtifactStore artifactStore)
         builder.AppendLine("</td></tr>");
     }
 
-    private static void AppendMetric(StringBuilder builder, string label, string value)
+    private static void AppendMetric(
+        StringBuilder builder,
+        string label,
+        string value,
+        bool reference = false)
     {
-        builder.Append("    <div class=\"metric\"><span>");
+        builder.Append("    <div class=\"metric");
+        if (reference)
+        {
+            builder.Append(" reference");
+        }
+
+        builder.Append("\"><span>");
         AppendEncoded(builder, label);
         builder.Append("</span><strong>");
         AppendEncoded(builder, value);
@@ -201,6 +240,13 @@ public sealed class FinalReportBuilder(IArtifactStore artifactStore)
         return rate.HasValue
             ? (rate.Value * 100).ToString("0.00", CultureInfo.InvariantCulture) + "%"
             : "not determinable";
+    }
+
+    private static string FormatTrustedCoverageRate(CoverageComparisonResult result)
+    {
+        return result.Trusted
+            ? FormatCoverageRate(result.CoverageRate)
+            : "不可判定";
     }
 
     private static void AppendEncoded(StringBuilder builder, string value) =>

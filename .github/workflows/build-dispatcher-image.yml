@@ -1,0 +1,89 @@
+name: Build and Push Coverage Dispatcher Docker Image
+run-name: Build and push coverage-dispatcher:${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'New Dispatcher version (for example, 1.0.0 or 1.0.0-rc1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-dispatcher-release
+  cancel-in-progress: false
+
+env:
+  IMAGE: 18790997531/coverage-dispatcher
+  IMAGE_TAG: ${{ inputs.tag }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Validate release source and version
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != Zevlune/DotNet-Devops-Infra || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::Publish from Zevlune/DotNet-Devops-Infra main only.'
+            exit 1
+          fi
+          if [[ ${#IMAGE_TAG} -gt 128 || ! "$IMAGE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9]+)*$ ]]; then
+            echo '::error::Use a new version such as 1.0.0 or 1.0.0-rc1.'
+            exit 1
+          fi
+
+  checks:
+    needs: validate
+    uses: ./.github/workflows/pr-ci.yml
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: image-release
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and test the release image
+        run: |
+          docker build --platform linux/amd64 -f src/Coverage.Dispatcher/Dockerfile \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$IMAGE_TAG" \
+            -t "$IMAGE:$IMAGE_TAG" .
+          bash tests/dispatcher_image_smoke.sh "$IMAGE:$IMAGE_TAG"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: '18790997531'
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Push the tested image once and record its digest
+        shell: bash
+        run: |
+          status=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' \
+            "https://hub.docker.com/v2/namespaces/${IMAGE%/*}/repositories/${IMAGE#*/}/tags/$IMAGE_TAG")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::Tag already exists or cannot be checked (HTTP $status)."
+            exit 1
+          fi
+          docker push "$IMAGE:$IMAGE_TAG"
+          ref=$(docker image inspect "$IMAGE:$IMAGE_TAG" --format '{{index .RepoDigests 0}}')
+          ref=${ref#docker.io/}
+          if [[ "$ref" != "$IMAGE@"* || ! "${ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo '::error::Could not determine the Docker Hub image digest.'
+            exit 1
+          fi
+          {
+            echo "### $IMAGE:$IMAGE_TAG"
+            echo "Commit: $GITHUB_SHA"
+            echo
+            echo '~~~bash'
+            echo "export COVERAGE_DISPATCHER_IMAGE=$ref"
+            echo 'docker compose -f docker-compose.dispatcher.yml pull'
+            echo 'docker compose -f docker-compose.dispatcher.yml up -d --no-build'
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
