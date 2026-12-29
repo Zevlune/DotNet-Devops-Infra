@@ -24,17 +24,19 @@ docker build \
 
 在 GitHub 仓库的 Settings → Secrets and variables → Actions 中添加 `DOCKERHUB_TOKEN`，值为有权推送到 `18790997531/dotnet-runtime-coverage` 的 Docker Hub 访问令牌。
 
-进入 Actions → **Build coverage base image** → **Run workflow**，选择要构建的分支并输入版本标签。工作流仅接受以下两种格式。
+进入 Actions → **Build coverage base image** → **Run workflow**，选择要构建的分支并输入 Runtime 标签。
 
-- 正式版使用 `主版本.次版本.修订号`，例如 `1.0.0`。
-- 预发版在正式版号后加小写 `-rc` 和从 1 开始的序号，例如 `1.0.0-rc1`、`1.0.0-rc2`。
+- 标签格式为 `主版本.次版本`，主版本至少为 `10`，例如 `10.0`、`11.0`。
+- 可附加小写 `-rcN` 表示预发版，`N` 从 `1` 开始，例如 `10.0-rc1`、`11.0-rc1`。
 
-标签最长 128 个字符。版本号各段和预发序号都不能有多余的前导零，例如 `01.0.0` 和 `1.0.0-rc01` 会被拒绝。
+标签最长 128 个字符。主版本、次版本和 rc 序号都不能有多余的前导零，例如 `010.0`、`10.00`、`10.0-rc0` 和 `10.0-rc01` 会被拒绝。
 
-输入 `1.0.0` 后，工作流会构建并推送以下 `linux/amd64` 镜像。
+当前 `dockerimage/Dockerfile` 固定使用 .NET 10。标签只用于标识推送的镜像，本身不会切换镜像的 .NET 底层版本。
+
+例如输入 `10.0` 后，工作流会构建并推送以下 `linux/amd64` 镜像。
 
 ```text
-18790997531/dotnet-runtime-coverage:1.0.0
+18790997531/dotnet-runtime-coverage:10.0
 ```
 
 只推送输入的 tag；使用已有 tag 会更新该 tag 指向的镜像。
