@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using Coverage.Sidecar;
 using Luck.Logging.Serilog;
-using Serilog.Debugging;
 
 const int sidecarPort = 6200;
 
@@ -11,24 +10,7 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
     Args = args,
     ContentRootPath = AppContext.BaseDirectory
 });
-var logPath = builder.Configuration["COVERAGE_SIDECAR_LOG_PATH"];
-if (string.IsNullOrWhiteSpace(logPath))
-    logPath = builder.Configuration["LuckLogging:FilePath"] ?? "logs/coverage-sidecar-.log";
-
-SelfLog.Enable(Console.Error);
-try
-{
-    logPath = Path.GetFullPath(logPath, builder.Environment.ContentRootPath);
-    builder.Configuration["LuckLogging:FilePath"] = logPath;
-    builder.AddLuckSerilog();
-}
-catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-{
-    Console.Error.WriteLine($"Sidecar cannot open file log '{logPath}'. Using console logging. {ex.Message}");
-    logPath = "(console only)";
-    builder.Logging.AddSimpleConsole(options => options.IncludeScopes = true);
-    builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
-}
+SidecarLogging.Configure(builder);
 
 try
 {
@@ -37,7 +19,7 @@ try
     builder.WebHost.UseSetting(WebHostDefaults.HttpsPortsKey, "");
     builder.WebHost.ConfigureKestrel(options => options.ListenAnyIP(sidecarPort));
     builder.Services.AddHttpClient("upload", client => client.Timeout = Timeout.InfiniteTimeSpan)
-        .RemoveAllLoggers() // The URL may contain a signed query. Log only the destination host ourselves.
+        .RemoveAllLoggers() // The URL may contain a signed query. Log the redacted URL ourselves.
         .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
     builder.Services.AddSingleton<DispatcherUploadClient>();
     builder.Services.AddSingleton<SnapshotService>();
@@ -48,15 +30,19 @@ try
         branch.UseLuckRequestLogContext();
         branch.Use(async (context, next) =>
         {
-            context.Response.Headers["X-Trace-Id"] = Activity.Current?.TraceId.ToString() ?? context.TraceIdentifier;
+            var activity = Activity.Current;
+            context.Response.Headers["X-Trace-Id"] = activity is not null && activity.TraceId != default
+                ? activity.TraceId.ToString() : context.TraceIdentifier;
+            app.Logger.LogInformation("Request started. Method={Method} Path={Path} ContentLength={ContentLength}",
+                context.Request.Method, context.Request.Path, context.Request.ContentLength);
             await next();
         });
     });
     app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
     app.MapPost("/coverage", CreateSnapshot);
     app.Lifetime.ApplicationStarted.Register(() =>
-        app.Logger.LogInformation("Coverage.Sidecar listening on port {Port}. Log file pattern={LogPath} UploadUrlConfigured={Configured}",
-            sidecarPort, logPath, !string.IsNullOrWhiteSpace(app.Configuration["COVERAGE_UPLOAD_URL"])));
+        app.Logger.LogInformation("Coverage.Sidecar listening on port {Port}. PID={ProcessId} SnapshotDirectory={Directory} UploadUrlSource=request",
+            sidecarPort, Environment.ProcessId, SnapshotService.SnapshotDirectory));
     app.Lifetime.ApplicationStopping.Register(() => app.Logger.LogInformation("Coverage.Sidecar stopping"));
     app.Run();
 }
@@ -73,6 +59,7 @@ finally
 static async Task<IResult> CreateSnapshot(
     SnapshotRequest request, SnapshotService service, HttpContext context, ILogger<SnapshotService> logger)
 {
+    var traceId = context.Response.Headers["X-Trace-Id"].ToString();
     using var scope = logger.BeginLuckLogScope(module: "Coverage.Sidecar", category: "Snapshot",
         filter1: LogText.SingleLine(request.ServiceUk), filter2: LogText.SingleLine(request.Env));
     try
@@ -83,21 +70,29 @@ static async Task<IResult> CreateSnapshot(
     catch (SnapshotBusyException)
     {
         logger.LogWarning("Snapshot rejected because another snapshot is in progress");
-        return Results.Conflict(new { success = false, message = "A snapshot is already in progress." });
+        return Results.Conflict(new { success = false, traceId, message = "A snapshot is already in progress." });
     }
     catch (ArgumentException ex)
     {
         logger.LogWarning("Snapshot request rejected: {Reason}", ex.Message);
-        return Results.BadRequest(new { success = false, message = ex.Message });
+        return Results.BadRequest(new { success = false, traceId, message = ex.Message });
     }
     catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
     {
         logger.LogWarning("Snapshot request canceled by the caller");
         return Results.StatusCode(499);
     }
-    catch (Exception)
+    catch (SnapshotFailureException ex)
     {
-        // SnapshotService logs the failure with the exact stage and retained file path.
-        return Results.Problem("Coverage snapshot or upload failed. Check the sidecar logs.", statusCode: 502);
+        return Results.Problem(detail: ex.Message, statusCode: 502, title: "Coverage snapshot or upload failed",
+            extensions: new Dictionary<string, object?>
+            {
+                ["traceId"] = traceId,
+                ["stage"] = ex.Stage,
+                ["errorCode"] = ex.ErrorCode,
+                ["elapsedMs"] = ex.ElapsedMs,
+                ["upstreamStatusCode"] = ex.UpstreamStatusCode,
+                ["snapshotRetained"] = ex.SnapshotRetained
+            });
     }
 }

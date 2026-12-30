@@ -21,6 +21,13 @@ public sealed class FileArtifactStore : IArtifactStore
 
     public string RootPath => rootPath;
 
+    public Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        File.Delete(ResolvePath(relativePath));
+        return Task.CompletedTask;
+    }
+
     public async Task WriteAsync(string relativePath, Stream content, CancellationToken cancellationToken = default)
     {
         var targetPath = ResolvePath(relativePath);
@@ -93,7 +100,7 @@ public sealed class FileArtifactStore : IArtifactStore
             path,
             FileMode.Open,
             FileAccess.Read,
-            FileShare.Read,
+            FileShare.Read | FileShare.Delete,
             81920,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         return Task.FromResult<Stream?>(stream);

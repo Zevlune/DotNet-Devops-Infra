@@ -5,26 +5,22 @@ using System.Text.Json;
 
 namespace Coverage.Dispatcher.Application;
 
-public sealed record FinalReportArtifacts(string JsonPath, string HtmlPath);
-
 public sealed class FinalReportBuilder(IArtifactStore artifactStore)
 {
-    public async Task<FinalReportArtifacts> BuildAndSaveAsync(
-        CoverageComparisonResult result,
+    public async Task BuildAndSaveAsync(
+        string name,
+        ReportResponse report,
         CancellationToken cancellationToken = default)
     {
-        var jsonPath = $"runs/{result.RunId}/result.json";
-        var htmlPath = $"runs/{result.RunId}/report.html";
-        var json = JsonSerializer.Serialize(result, DispatcherJson.Options);
-        var html = BuildHtml(result);
-
-        await artifactStore.WriteTextAsync(jsonPath, json, cancellationToken);
-        await artifactStore.WriteTextAsync(htmlPath, html, cancellationToken);
-        return new FinalReportArtifacts(jsonPath, htmlPath);
+        await artifactStore.WriteTextAsync($"{name}.html", BuildHtml(report), cancellationToken);
+        await artifactStore.WriteTextAsync(
+            $"{name}.json", JsonSerializer.Serialize(report, DispatcherJson.Options), cancellationToken);
     }
 
-    private static string BuildHtml(CoverageComparisonResult result)
+    private static string BuildHtml(ReportResponse report)
     {
+        var result = report.Result
+            ?? throw new InvalidOperationException("A comparison result is required to build the HTML report.");
         var builder = new StringBuilder(8192);
         var pullRequest = result.PullRequest;
         var pullRequestNumber = result.PullRequestNumber ?? pullRequest?.Number;
@@ -79,9 +75,10 @@ public sealed class FinalReportBuilder(IArtifactStore artifactStore)
 
         builder.AppendLine("  <h2>比较范围</h2>");
         builder.AppendLine("  <table>");
-        AppendRow(builder, "需求", result.IssueKey);
-        AppendRow(builder, "服务", result.ServiceUk);
-        AppendRow(builder, "环境", result.Env);
+        AppendRow(builder, "需求", report.IssueKey);
+        AppendRow(builder, "服务", report.ServiceUk);
+        AppendRow(builder, "环境", report.Env);
+        AppendRow(builder, "报告文件", report.FileName);
         AppendRow(builder, "仓库", $"{result.Provider} / {result.Repository}");
         if (pullRequestNumber.HasValue)
             AppendRow(builder, "PR 编号", $"#{pullRequestNumber}");
@@ -95,8 +92,7 @@ public sealed class FinalReportBuilder(IArtifactStore artifactStore)
         }
         AppendRow(builder, "来源分支或引用", result.Source);
         AppendRow(builder, "目标分支或引用", result.Target);
-        AppendRow(builder, "Run ID", result.RunId);
-        AppendRow(builder, "构建 SHA", result.BuildSha ?? "未提供");
+        AppendRow(builder, "构建 SHA", string.IsNullOrWhiteSpace(report.BuildSha) ? "未提供" : report.BuildSha);
         AppendRow(builder, "实际比较源 SHA", result.SourceSha ?? "未解析");
         AppendRow(builder, "实际比较目标 SHA", result.TargetSha ?? "未解析");
         AppendRow(builder, "差异基线 SHA", result.BaselineSha ?? "未解析");

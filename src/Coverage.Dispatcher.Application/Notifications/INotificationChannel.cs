@@ -12,7 +12,7 @@ public interface INotificationChannel
 }
 
 public sealed record NotificationMessage(
-    string RunId,
+    string FileName,
     string Status,
     bool Trusted,
     string Source,
@@ -37,7 +37,7 @@ public static class NotificationText
             ? (message.CoverageRate.Value * 100).ToString("0.00", CultureInfo.InvariantCulture) + "%"
             : "not determinable";
         var text = new StringBuilder();
-        text.Append("Coverage Dispatcher run ").AppendLine(message.RunId);
+        text.Append("Coverage Dispatcher report ").AppendLine(message.FileName);
         text.Append("Status: ").Append(message.Status)
             .Append(" (trusted=").Append(message.Trusted ? "true" : "false").AppendLine(")");
         text.Append("Provider: ").AppendLine(message.Provider);

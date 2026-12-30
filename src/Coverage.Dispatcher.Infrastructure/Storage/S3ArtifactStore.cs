@@ -54,6 +54,18 @@ public sealed class S3ArtifactStore : IArtifactStore, IDisposable
         httpClient = CreateHttpClient();
     }
 
+    public async Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        using var request = CreateSignedRequest(HttpMethod.Delete, BuildTarget(relativePath), EmptyPayloadSha256);
+        using var response = await SendAsync(
+            request, HttpCompletionOption.ResponseHeadersRead, "DELETE", cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.NotFound)
+        {
+            throw CreateStatusException("DELETE", response.StatusCode);
+        }
+    }
+
     public async Task WriteAsync(
         string relativePath,
         Stream content,

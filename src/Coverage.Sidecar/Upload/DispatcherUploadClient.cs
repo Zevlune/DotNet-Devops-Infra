@@ -3,41 +3,78 @@ using System.Text.Json;
 
 namespace Coverage.Sidecar;
 
-public sealed class DispatcherUploadClient(
-    IHttpClientFactory clients,
-    ILogger<DispatcherUploadClient> logger)
+public sealed class DispatcherUploadClient(IHttpClientFactory clients, ILogger<DispatcherUploadClient> logger)
 {
-    public async Task<string?> UploadAsync(
-        Uri uri,
-        MultipartFormDataContent form,
+    public async Task<string> UploadAsync(Uri uri, MultipartFormDataContent form, string expectedFileName,
         CancellationToken cancellationToken)
     {
-        var destination = uri.Authority;
-        logger.LogInformation("Uploading snapshot. Destination={Destination}", destination);
         var elapsed = Stopwatch.StartNew();
-        using var response = await clients.CreateClient("upload").PostAsync(uri, form, cancellationToken);
-        logger.LogInformation("Upload response. Destination={Destination} StatusCode={StatusCode} ElapsedMs={ElapsedMs}",
-            destination, (int)response.StatusCode, elapsed.ElapsedMilliseconds);
-        response.EnsureSuccessStatusCode();
-        string? runId = null;
-        if (string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+        using var client = clients.CreateClient("upload");
+        using var response = await client.PostAsync(uri, form, cancellationToken);
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        logger.LogInformation(
+            "Upload response. Stage=upload StatusCode={StatusCode} ContentType={ContentType} ElapsedMs={ElapsedMs}",
+            (int)response.StatusCode, LogText.SingleLine(mediaType), elapsed.ElapsedMilliseconds);
+        // Avoid including an untrusted HTTP reason phrase in the exception.
+        if (!response.IsSuccessStatusCode)
         {
-            try
-            {
-                using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
-                if (json.RootElement.ValueKind == JsonValueKind.Object &&
-                    json.RootElement.TryGetProperty("runId", out var value) && value.ValueKind == JsonValueKind.String)
-                    runId = value.GetString();
-            }
-            catch (JsonException) { logger.LogWarning("Upload service returned invalid JSON; runId is unavailable."); }
+            throw new HttpRequestException($"Upload returned HTTP {(int)response.StatusCode}.", null,
+                response.StatusCode);
         }
 
-        // An HTTP 200 from a proxy or login page is not a Dispatcher receipt.
-        // Keep legacy, non-Dispatcher upload destinations compatible.
-        if (uri.AbsolutePath.TrimEnd('/').EndsWith("/api/coverage/ingest", StringComparison.OrdinalIgnoreCase) &&
-            !Guid.TryParseExact(runId, "N", out _))
-            throw new InvalidDataException("Dispatcher did not return a valid runId. The snapshot was retained.");
+        var dispatcher = uri.AbsolutePath.TrimEnd('/').EndsWith("/api/coverage/ingest", StringComparison.OrdinalIgnoreCase);
+        if (!dispatcher)
+        {
+            logger.LogInformation(
+                "Upload accepted. Stage=upload FileName={FileName} ElapsedMs={ElapsedMs}",
+                LogText.SingleLine(expectedFileName), elapsed.ElapsedMilliseconds);
+            return expectedFileName;
+        }
 
-        return runId;
+        if (!string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException("Invalid Dispatcher receipt (content-type-not-json).");
+        }
+
+        string? status = null;
+        string? fileName = null;
+        try
+        {
+            using var json = await JsonDocument.ParseAsync(
+                await response.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
+            if (json.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                throw new InvalidDataException("Invalid Dispatcher receipt (invalid-json-object).");
+            }
+            if (json.RootElement.TryGetProperty("status", out var statusValue) &&
+                statusValue.ValueKind == JsonValueKind.String)
+            {
+                status = statusValue.GetString();
+            }
+            if (json.RootElement.TryGetProperty("fileName", out var fileNameValue) &&
+                fileNameValue.ValueKind == JsonValueKind.String)
+            {
+                fileName = fileNameValue.GetString();
+            }
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException(
+                $"Invalid Dispatcher receipt (invalid-json at line {ex.LineNumber}, byte {ex.BytePositionInLine}).", ex);
+        }
+
+        if (string.IsNullOrEmpty(status))
+            throw new InvalidDataException("Invalid Dispatcher receipt (missing-status).");
+        if (!string.Equals(status, "received", StringComparison.Ordinal))
+            throw new InvalidDataException("Invalid Dispatcher receipt (unexpected-status).");
+        if (string.IsNullOrEmpty(fileName))
+            throw new InvalidDataException("Invalid Dispatcher receipt (missing-fileName).");
+        if (!string.Equals(fileName, expectedFileName, StringComparison.Ordinal))
+            throw new InvalidDataException(
+                $"Invalid Dispatcher receipt (fileName-mismatch). Expected '{LogText.SingleLine(expectedFileName)}'.");
+
+        logger.LogInformation("Upload accepted. Stage=upload FileName={FileName} ElapsedMs={ElapsedMs}",
+            LogText.SingleLine(fileName), elapsed.ElapsedMilliseconds);
+        return fileName;
     }
 }

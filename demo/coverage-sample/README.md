@@ -22,22 +22,28 @@
 docker build -f dockerimage/Dockerfile -t dotnet-runtime-coverage:upload-local .
 docker compose -f docker-compose.upload.yml up -d --build
 curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:5080/health
-python3 demo/coverage-sample/scripts/upload-snapshot.py REQ-123
+python3 demo/coverage-sample/scripts/upload-snapshot.py
 ```
 
-脚本调用示例业务、触发 Sidecar、查询 Dispatcher，并检查下载的 XML。它还会输出 Sidecar 返回的 `X-Trace-Id`，可用于[定位一次请求的日志](../../src/Coverage.Sidecar/README.md#查看日志)。在仓库根目录运行 `tail -F demo/coverage-sample/coverage/logs/coverage-sidecar-*.log` 可实时查看文件，或运行 `docker compose -f docker-compose.upload.yml logs -f api` 查看容器控制台。
+脚本无参数时默认使用 `issueKey=DEMO-VERIFY`、`SERVICEUK=coverage-sample`、`ENV=demo`，并在 Sidecar 请求体中传入本地联调地址 `http://dispatcher:8080/api/coverage/ingest`。也可以在第一个参数传入其他 `issueKey`，或在 `issueKey` 后追加业务容器可访问且指向同一 Dispatcher 的完整 `uploadUrl`：
+
+```bash
+python3 demo/coverage-sample/scripts/upload-snapshot.py REQ-123 http://host.docker.internal:8080/api/coverage/ingest
+```
+
+脚本调用示例业务、触发 Sidecar，按 `GET /api/coverage/reports/{name}.json` 查询状态，下载并校验 `.xml`，再核对宿主存储根目录下的 `{name}.xml`。它还会输出 Sidecar 返回的 `X-Trace-Id`，可用于[定位一次请求的日志](../../src/Coverage.Sidecar/README.md#查看日志)。在仓库根目录运行 `tail -F demo/coverage-sample/coverage/logs/coverage-sidecar-*.log` 可实时查看文件，或运行 `docker compose -f docker-compose.upload.yml logs -f api` 查看容器控制台。
 
 也可以单独触发上传并查看响应头。
 
 ```bash
 curl -isS http://127.0.0.1:6200/coverage \
   -H 'Content-Type: application/json' \
-  -d '{"serviceUk":"coverage-sample","env":"demo","reportType":"incremental","issueKey":"REQ-123"}'
+  -d '{"uploadUrl":"http://dispatcher:8080/api/coverage/ingest","serviceUk":"coverage-sample","env":"test","issueKey":"DEMO-VERIFY"}'
 ```
 
-- 业务容器中的 Sidecar 通过 `http://dispatcher:8080/api/coverage/ingest` 固定上传，调用方无需传入地址。Dispatcher 面向内网提供服务，所有入口均免鉴权，任何能连通它的人都可以上传、比较、查询和下载。
-- 用返回的 `runId` 访问 `http://127.0.0.1:8080/api/coverage/runs/{runId}/coverage.xml`。宿主机默认文件路径为仓库根目录的 `coverage-data/runs/{runId}/coverage.xml`，可通过 `COVERAGE_STORAGE_ROOT_DIR` 改为大盘目录。
-- 上传成功后的状态为 `received`，不会自动发起 Git 对比。未传构建 SHA 时保留 runId，后续按 runId 补绑。
+- 调用 `POST /coverage` 时必须显式传入完整 `uploadUrl`，并必传非空 `serviceUk`、`env`、`issueKey`。本地联调使用 `http://dispatcher:8080/api/coverage/ingest`，由业务容器通过 Compose 网络访问 Dispatcher。Dispatcher 面向内网提供服务，所有入口均免鉴权，任何能连通它的人都可以上传、比较、查询和下载。
+- 上例生成 `name=coverage-sample~test~DEMO-VERIFY`。通过 `GET http://127.0.0.1:8080/api/coverage/reports/coverage-sample~test~DEMO-VERIFY.json` 查询状态，通过同名 `.xml` 地址下载快照。宿主机默认文件为仓库根目录的 `coverage-data/coverage-sample~test~DEMO-VERIFY.xml`，可通过 `COVERAGE_STORAGE_ROOT_DIR` 改为大盘目录。
+- 上传成功后的状态为 `received`，不会自动发起 Git 对比。重复上传同一组三字段会替换 XML、重写 JSON 并清除旧结果。未传构建 SHA 时，可在首次比较请求中显式补齐。
 - 结束联调可执行 `docker compose -f docker-compose.upload.yml down`。XML 仍保留在挂载目录。
 
 下文介绍单独运行 demo 并接入外部 Dispatcher 的方式。
@@ -140,17 +146,17 @@ curl -fsS http://localhost:5080/greet/Alice
 
 ## 5. 生成并上传覆盖率快照
 
-要接入 Dispatcher，启动 demo 前请设置 `COVERAGE_BUILD_SHA` 为业务镜像构建时的完整提交号，并把 `COVERAGE_UPLOAD_URL` 设为业务容器能访问的完整上传地址。配置后该地址是唯一允许的上传目标，请求可省略 `uploadUrl`；未配置时须在请求中提供完整上传地址。更新环境变量后执行 `docker compose up -d`，再发起业务请求。更新 Sidecar 代码后，需要按第 1、2 步依次重建基础镜像和 demo 镜像。
+要接入 Dispatcher，启动 demo 前请设置 `COVERAGE_BUILD_SHA` 为业务镜像构建时的完整提交号。修改环境变量后执行 `docker compose up -d`，再发起业务请求。每次调用 `/coverage` 都必须在请求体中显式传入业务容器能访问的完整 `uploadUrl`，Sidecar 只使用该请求地址。更新 Sidecar 代码后，需要按第 1、2 步依次重建基础镜像和 demo 镜像。
 
-在调用过业务接口后触发采集。下面显式传入与配置一致的完整地址，也可以省略 `uploadUrl`。
+在调用过业务接口后触发采集。下面显式传入完整上传地址。
 
 ```bash
 curl -fsS http://127.0.0.1:6200/coverage \
   -H 'Content-Type: application/json' \
-  -d '{"uploadUrl":"https://coverage.example.com/api/coverage/ingest","serviceUk":"coverage-sample","env":"dev","reportType":"incremental","issueKey":"REQ-123"}'
+  -d '{"uploadUrl":"https://coverage.example.com/api/coverage/ingest","serviceUk":"coverage-sample","env":"dev","issueKey":"REQ-123"}'
 ```
 
-快照临时存放在容器 `/coverage/snapshots/`，对应宿主机 `demo/coverage-sample/coverage/snapshots/`。上传成功后会清理该临时文件。Dispatcher 返回的 `runId` 用于找到持久化的 XML 和生成报告。查看实际挂载源目录可执行以下命令。
+快照临时存放在容器 `/coverage/snapshots/`，对应宿主机 `demo/coverage-sample/coverage/snapshots/`。上传成功后会清理该临时文件。Dispatcher 在存储根目录直接保存 `coverage-sample~dev~REQ-123.xml` 和 `coverage-sample~dev~REQ-123.json`，比较后再生成同名 `.html`。重复上传同一组三字段会替换快照并清除旧结果。查看实际挂载源目录可执行以下命令。
 
 ```bash
 docker inspect "$(docker compose ps -q api)" --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}'
@@ -160,7 +166,21 @@ docker inspect "$(docker compose ps -q api)" --format '{{range .Mounts}}{{printl
 
 ## 6. 获取 HTML 报告
 
-按 [Dispatcher 操作说明](../../src/Coverage.Dispatcher/README.md) 将相同的 `issueKey`、`serviceUk` 和 `env` 连同仓库与 PR 号提交到 `POST /api/coverage/compare`。本 demo 的构建上下文是仓库子目录，需要设置 `repositorySubdirectory` 为 `demo/coverage-sample`。通过返回的 `reportUrl` 下载 HTML。
+按 [Dispatcher 操作说明](../../src/Coverage.Dispatcher/README.md) 将相同的 `serviceUk`、`env` 和 `issueKey` 连同仓库与 PR 号提交到 `POST /api/coverage/compare`。本 demo 的构建上下文是仓库子目录，需要设置 `repositorySubdirectory` 为 `demo/coverage-sample`。每次比较都会重新提供 Git 参数；`buildSha` 可省略，传入时作为核对条件，若上传时没有 SHA 也可在首次比较中补齐。
+
+```bash
+curl -fsS "https://coverage.example.com/api/coverage/compare" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "serviceUk":"coverage-sample","env":"dev","issueKey":"REQ-123",
+    "repository":"org/repo","pullRequestNumber":7,
+    "repositorySubdirectory":"demo/coverage-sample"
+  }'
+```
+
+显式分支比较时，使用 `source` 和 `target` 代替 `pullRequestNumber`。比较完成后通过返回的 `reportUrl` 下载 HTML；快照状态和结果由 `GET /api/coverage/reports/{name}.json` 返回。
+
+旧版 `coverage-data/runs/`、`metadata.json`、`state.json` 和 `result.json` 不再读取。升级到本版本后，每个 `serviceUk`、`env`、`issueKey` 组合都必须重新上传一份快照，历史快照不会自动迁移。
 
 宿主机的 xUnit 测试不会计入容器内的采集 session。
 

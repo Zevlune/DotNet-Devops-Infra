@@ -25,7 +25,6 @@ builder.Services.AddSingleton<IArtifactStore>(serviceProvider =>
         : new FileArtifactStore(configuration);
 });
 builder.Services.AddSingleton<OutboundUrlPolicy>();
-builder.Services.AddSingleton<MemoryTokenVault>();
 builder.Services.AddSingleton<UnifiedDiffParser>();
 builder.Services.AddSingleton<CoberturaParser>();
 builder.Services.AddSingleton<ChangeCoverageCalculator>();
@@ -73,6 +72,10 @@ app.MapPost("/api/coverage/ingest", async (
     {
         return Results.BadRequest(new { success = false, message = exception.Message });
     }
+    catch (RunComparisonConflictException exception)
+    {
+        return Results.Conflict(new { success = false, message = exception.Message });
+    }
     catch (IngestTooLargeException exception)
     {
         return Results.Json(
@@ -117,55 +120,18 @@ app.MapPost("/api/coverage/ingest", async (
     }
 });
 
-app.MapPost("/api/coverage/compare", Compare);
-app.MapPost("/api/coverage/runs/{runId}/compare", Compare);
-
-static async Task<IResult> Compare(
-    HttpRequest request,
+app.MapPost("/api/coverage/compare", async (
+    CompareRequest request,
     CoverageRunService service,
-    ILogger<CoverageRunService> logger)
+    ILogger<CoverageRunService> logger,
+    CancellationToken cancellationToken) =>
 {
-    var runId = request.RouteValues["runId"] as string;
     try
     {
-        CompareRequest? comparisonRequest = null;
-        if (request.HttpContext.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody == true)
-        {
-            if (!request.HasJsonContentType())
-            {
-                return Results.BadRequest(new
-                {
-                    success = false,
-                    message = "Compare request body must use application/json."
-                });
-            }
-
-            comparisonRequest = await request.ReadFromJsonAsync<CompareRequest>(request.HttpContext.RequestAborted);
-            if (comparisonRequest is null)
-            {
-                return Results.BadRequest(new
-                {
-                    success = false,
-                    message = "Compare request body must be a JSON object."
-                });
-            }
-        }
-
-        var response = await service.CompareAsync(
-            runId,
-            comparisonRequest,
-            request.HttpContext.RequestAborted);
+        var response = await service.CompareAsync(request, cancellationToken);
         return response is null
-            ? Results.NotFound(new { success = false, message = "Coverage run was not found." })
+            ? Results.NotFound(new { success = false, message = "Coverage report was not found." })
             : Results.Ok(response);
-    }
-    catch (System.Text.Json.JsonException)
-    {
-        return Results.BadRequest(new
-        {
-            success = false,
-            message = "Compare request body contains invalid JSON."
-        });
     }
     catch (IngestValidationException exception)
     {
@@ -184,52 +150,36 @@ static async Task<IResult> Compare(
             "Coverage comparison failed. Check dispatcher logs.",
             statusCode: StatusCodes.Status500InternalServerError);
     }
+});
+
+app.MapGet("/api/coverage/reports/{name}.json", async (
+    string name, HttpContext context, CoverageRunService service, CancellationToken cancellationToken) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    var report = await service.GetReportAsync(name, cancellationToken);
+    return report is null ? Results.NotFound() : Results.Ok(report);
+});
+
+app.MapGet("/api/coverage/reports/{name}.html", async (
+    string name, HttpContext context, CoverageRunService service, CancellationToken cancellationToken) =>
+{
+    var stream = await service.OpenReportAsync(name, cancellationToken);
+    return Download(context, stream, "text/html; charset=utf-8");
+});
+
+app.MapGet("/api/coverage/reports/{name}.xml", async (
+    string name, HttpContext context, CoverageRunService service, CancellationToken cancellationToken) =>
+{
+    var stream = await service.OpenCoverageAsync(name, cancellationToken);
+    return Download(context, stream, "application/xml", $"{name}.xml");
+});
+
+static IResult Download(HttpContext context, Stream? stream, string contentType, string? fileName = null)
+{
+    context.Response.Headers.XContentTypeOptions = "nosniff";
+    context.Response.Headers.CacheControl = "no-store";
+    return stream is null ? Results.NotFound() : Results.Stream(stream, contentType, fileDownloadName: fileName);
 }
-
-app.MapGet("/api/coverage/runs/{runId}", async (
-    string runId,
-    CoverageRunService service,
-    CancellationToken cancellationToken) =>
-{
-    var response = await service.GetRunAsync(runId, cancellationToken);
-    return response is null
-        ? Results.NotFound(new { success = false, message = "Coverage run was not found." })
-        : Results.Ok(response);
-});
-
-app.MapGet("/api/coverage/runs/{runId}/report.html", async (
-    string runId,
-    HttpContext context,
-    CoverageRunService service,
-    CancellationToken cancellationToken) =>
-{
-    var stream = await service.OpenReportAsync(runId, cancellationToken);
-    if (stream is null)
-    {
-        return Results.NotFound();
-    }
-
-    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    context.Response.Headers["Cache-Control"] = "no-store";
-    return Results.Stream(stream, "text/html; charset=utf-8");
-});
-
-app.MapGet("/api/coverage/runs/{runId}/coverage.xml", async (
-    string runId,
-    HttpContext context,
-    CoverageRunService service,
-    CancellationToken cancellationToken) =>
-{
-    var stream = await service.OpenCoverageAsync(runId, cancellationToken);
-    if (stream is null)
-    {
-        return Results.NotFound();
-    }
-
-    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    context.Response.Headers["Cache-Control"] = "no-store";
-    return Results.Stream(stream, "application/xml", fileDownloadName: "coverage.xml");
-});
 
 app.Run();
 

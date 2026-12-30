@@ -18,7 +18,7 @@ from pathlib import Path
 ISSUE_KEY = "REQ-123"
 SERVICE_UK = "smoke-service"
 ENV = "dev"
-REPORT_TYPE = "incremental"
+NAME = f"{SERVICE_UK}~{ENV}~{ISSUE_KEY}"
 REPOSITORY = "org/repo"
 PR_NUMBER = 7
 GITHUB_TOKEN = "dummy-token"
@@ -233,7 +233,7 @@ def expect_json(result, label):
     return json.loads(body.decode("utf-8"))
 
 
-def multipart_ingest_body(sha=SOURCE_SHA):
+def multipart_ingest_body(sha=SOURCE_SHA, issue=ISSUE_KEY, xml=COVERAGE_XML):
     boundary = "----dispatcher-smoke-boundary"
     parts = [
         (
@@ -241,17 +241,18 @@ def multipart_ingest_body(sha=SOURCE_SHA):
             'Content-Disposition: form-data; name="file"; filename="coverage.xml"\r\n'
             "Content-Type: application/xml\r\n\r\n"
         ).encode("utf-8")
-        + COVERAGE_XML
+        + xml
         + b"\r\n"
     ]
     fields = (
-        ("issueKey", ISSUE_KEY),
+        ("issueKey", issue),
         ("serviceUk", SERVICE_UK),
         ("env", ENV),
         ("buildSha", sha),
-        ("reportType", REPORT_TYPE),
     )
     for name, value in fields:
+        if value is None:
+            continue
         parts.append(
             (
                 f'--{boundary}\r\n'
@@ -413,9 +414,11 @@ def main():
                 ),
                 "ingest",
             )
-            run_id = ingest.get("runId")
-            if not run_id:
-                raise AssertionError(f"ingest did not return runId: {ingest}")
+            assert ingest == {"fileName": NAME + ".xml", "status": "received"}
+            assert {p.name for p in storage_root.iterdir()} == {NAME + ".xml", NAME + ".json"}
+            for invalid in (None, "", " ", ".", "..", "../bad", "a~b", "a/b", "中" * 70):
+                data, mime = multipart_ingest_body(issue=invalid)
+                assert http_request("POST", f"{base_url}/api/coverage/ingest", data, mime)[0] == 400
 
             stop_process(process)
             process, base_url = start_dispatcher(
@@ -434,7 +437,7 @@ def main():
                 "compare PR",
             )
             result = compared["result"]
-            assert compared.get("runId") == run_id
+            assert compared.get("fileName") == NAME + ".xml"
             assert result["pullRequestNumber"] == PR_NUMBER
             assert result["sourceSha"] == SOURCE_SHA
             assert result["targetSha"] == INITIAL_BASE_SHA
@@ -450,7 +453,7 @@ def main():
                 "compare merged PR",
             )
             merged_result = merged["result"]
-            assert merged.get("runId") == run_id
+            assert merged.get("fileName") == NAME + ".xml"
             assert merged_result["pullRequestNumber"] == PR_NUMBER
             assert merged_result["sourceSha"] == SOURCE_SHA
             assert merged_result["targetSha"] == FIRST_PARENT_SHA
@@ -468,76 +471,72 @@ def main():
             )
             assert wrong_sha_status == 404
 
-            retried = expect_json(
-                http_request(
-                    "POST",
-                    f"{base_url}/api/coverage/runs/{run_id}/compare",
-                ),
-                "retry compare by runId",
-            )
+            api = f"{base_url}/api/coverage"
+            compare = f"{api}/compare"
+            report = f"{api}/reports/{NAME}"
+            retried = expect_json(post_json(compare, compare_payload()), "retry compare")
             retried_result = retried["result"]
-            assert retried.get("runId") == run_id
+            assert retried.get("fileName") == NAME + ".xml"
             assert retried_result["pullRequestNumber"] == PR_NUMBER
             assert retried_result["targetSha"] == FIRST_PARENT_SHA
             assert retried_result["observedCoverageRate"] == 0.5
 
-            xml_status, xml_body = http_request(
-                "GET",
-                f"{base_url}/api/coverage/runs/{run_id}/coverage.xml",
-            )
-            assert xml_status == 200
-            assert xml_body == COVERAGE_XML
-            api = f"{base_url}/api/coverage"
-            compare = f"{api}/compare"
-            run_compare = f"{api}/runs/{run_id}/compare"
-            for key in ("serviceUk", "env", "issueKey"):
-                wrong = {**compare_payload(), key: "other"}
-                assert post_json(compare, wrong)[0] == 404
-                assert post_json(run_compare, wrong)[0] == 400
-            assert post_json(run_compare, {"buildSha": MERGE_SHA})[0] == 400
-            assert post_json(run_compare, {"pullRequestNumber": 7, "source": "main"})[0] == 400
-            assert post_json(run_compare, {"repositorySubdirectory": "../bad"})[0] == 400
-            assert post_json(run_compare, {"issueKey": "z" * 513})[0] == 400
+            assert http_request("GET", report + ".xml") == (200, COVERAGE_XML)
+            assert http_request("GET", report + ".html")[0] == 200
+            assert expect_json(http_request("GET", report + ".json"), "status")["result"] == retried_result
+            for key in identity:
+                assert post_json(compare, {**compare_payload(), key: "other"})[0] == 404
+                assert post_json(compare, {**compare_payload(), key: ""})[0] == 400
+            for bad in ({"source": "main"}, {"repositorySubdirectory": "../bad"}, {"issueKey": "z" * 513}):
+                assert post_json(compare, {**compare_payload(), **bad})[0] == 400
 
-            # The latest pointer follows the merge build. The SHA-specific one still points at head.
-            body, content_type = multipart_ingest_body(MERGE_SHA)
-            new_run = expect_json(http_request("POST", f"{api}/ingest", body, content_type), "merge ingest")
+            # Replace the XML and invalidate the previous comparison for this identity.
+            replacement = COVERAGE_XML.replace(b'Smoke', b'Merge')
+            body, content_type = multipart_ingest_body(MERGE_SHA, xml=replacement)
+            assert expect_json(http_request("POST", f"{api}/ingest", body, content_type), "merge ingest") == ingest
+            assert http_request("GET", report + ".xml") == (200, replacement)
+            assert http_request("GET", report + ".html")[0] == 404
+            assert {p.name for p in storage_root.iterdir()} == {NAME + ".xml", NAME + ".json"}
+            current = expect_json(http_request("GET", report + ".json"), "replacement")
+            assert current["status"] == "received" and current["buildSha"] == MERGE_SHA
+            assert current["result"] is None and current["reportUrl"] is None
             latest = compare_payload()
             del latest["buildSha"]
             response = expect_json(post_json(compare, latest), "merge build")
-            assert response["runId"] == new_run["runId"] != run_id
+            assert response["fileName"] == ingest["fileName"]
             assert response["result"]["sourceSha"] == MERGE_SHA
             assert response["result"]["targetSha"] == FIRST_PARENT_SHA
             assert response["result"]["observedCoverageRate"] == 0.5
             assert b"50.00%" in http_request("GET", base_url + response["reportUrl"])[1]
-            assert expect_json(post_json(compare, compare_payload()), "old build")["runId"] == run_id
+            assert post_json(compare, compare_payload())[0] == 404
 
             server.stub_state.single_parent = True
             ambiguous = expect_json(post_json(compare, latest), "ambiguous merge")["result"]
             assert ambiguous["observedCoverageRate"] is None and not ambiguous["trusted"]
             assert any("single-parent" in error for error in ambiguous["errors"])
             server.stub_state.commits = 1
-            single = expect_json(post_json(compare, identity), "single commit merge")["result"]
+            single = expect_json(post_json(compare, latest), "single commit merge")["result"]
             assert single["observedCoverageRate"] == 0.5
             server.stub_state.additions = 3
-            partial = expect_json(post_json(compare, identity), "truncated patch")["result"]
+            partial = expect_json(post_json(compare, latest), "truncated patch")["result"]
             assert partial["observedCoverageRate"] is None
             assert any("additions" in error for error in partial["errors"])
             server.stub_state.additions = 2
             del latest["pullRequestNumber"]
             manual = dict(latest, source=MERGE_SHA, target=FIRST_PARENT_SHA, provider="github")
             direct = expect_json(post_json(compare, manual), "explicit commits")["result"]
-            assert direct["observedCoverageRate"] == 0.5 and direct["pullRequest"] is None
+            assert direct["observedCoverageRate"] == 0.5 and direct["pullRequest"] is None, direct["errors"]
 
             invalid_xml = body.replace(b"</coverage>", b"")
             assert http_request("POST", f"{api}/ingest", invalid_xml, content_type)[0] == 400
-            assert expect_json(post_json(compare, identity), "after bad XML")["runId"] == new_run["runId"]
-            legacy, content_type = multipart_ingest_body("")
-            legacy_run = expect_json(http_request("POST", f"{api}/ingest", legacy, content_type), "legacy upload")
-            assert expect_json(post_json(compare, identity), "before binding")["runId"] == new_run["runId"]
-            legacy_compare = f"{api}/runs/{legacy_run['runId']}/compare"
-            assert expect_json(post_json(legacy_compare, dict(manual, buildSha=MERGE_SHA)), "bind legacy")["result"]["observedCoverageRate"] == 0.5
-            assert expect_json(post_json(compare, identity), "after binding")["runId"] == legacy_run["runId"]
+            assert http_request("GET", report + ".xml") == (200, replacement)
+            assert http_request("GET", report + ".html")[0] == 200
+            unbound, content_type = multipart_ingest_body(None)
+            expect_json(http_request("POST", f"{api}/ingest", unbound, content_type), "upload without SHA")
+            bound = expect_json(post_json(compare, dict(manual, buildSha=MERGE_SHA)), "bind SHA")
+            assert bound["result"]["observedCoverageRate"] == 0.5
+            assert expect_json(http_request("GET", report + ".json"), "after binding")["buildSha"] == MERGE_SHA
+            assert post_json(compare, compare_payload())[0] == 404
             wrong, content_type = multipart_ingest_body("f" * 40)
             expect_json(http_request("POST", f"{api}/ingest", wrong, content_type), "unrelated build")
             unrelated = expect_json(post_json(compare, compare_payload(build_sha="f" * 40)), "wrong PR")["result"]

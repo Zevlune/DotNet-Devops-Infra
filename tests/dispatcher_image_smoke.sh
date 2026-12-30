@@ -28,19 +28,56 @@ base_url="http://$(docker port "$container_id" 8080/tcp)"
 curl -fsS --retry 15 --retry-delay 1 --retry-all-errors --max-time 5 \
   "$base_url/health" -o /dev/null
 curl -fsS --max-time 30 "$base_url/api/coverage/ingest" \
-  -F "file=@$fixture;type=application/xml" -F serviceUk=coverage-sample -F env=smoke \
+  -F "file=@$fixture;type=application/xml" -F serviceUk=coverage-sample -F env=smoke -F issueKey=REQ-123 \
   -o "$tmp_dir/ingest.json"
 
-run_id=$(python3 - "$tmp_dir/ingest.json" <<'PY'
-import json, re, sys
+name="coverage-sample~smoke~REQ-123"
+python3 - "$tmp_dir/ingest.json" "$name" <<'PYTHON'
+import json, sys
 with open(sys.argv[1], encoding="utf-8") as stream:
     receipt = json.load(stream)
-if receipt.get("status") != "received" or not re.fullmatch("[0-9a-f]{32}", receipt.get("runId", "")):
+if receipt != {"status": "received", "fileName": sys.argv[2] + ".xml"}:
     raise SystemExit(f"Unexpected ingest response: {receipt!r}")
-print(receipt["runId"])
-PY
-)
-cmp "$fixture" "$tmp_dir/data/runs/$run_id/coverage.xml"
-curl -fsS --max-time 30 "$base_url/api/coverage/runs/$run_id/coverage.xml" -o "$tmp_dir/download.xml"
+PYTHON
+cmp "$fixture" "$tmp_dir/data/$name.xml"
+test -s "$tmp_dir/data/$name.json"
+curl -fsS --max-time 30 "$base_url/api/coverage/reports/$name.json" -o "$tmp_dir/report.json"
+python3 - "$tmp_dir/report.json" "$name" <<'PYTHON'
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    report = json.load(stream)
+
+expected_keys = {
+    "fileName",
+    "status",
+    "serviceUk",
+    "env",
+    "issueKey",
+    "buildSha",
+    "receivedAt",
+    "reportUrl",
+    "result",
+}
+if set(report) != expected_keys:
+    raise SystemExit(f"Unexpected report keys: {sorted(report)!r}")
+
+expected = {
+    "fileName": sys.argv[2] + ".xml",
+    "status": "received",
+    "serviceUk": "coverage-sample",
+    "env": "smoke",
+    "issueKey": "REQ-123",
+    "buildSha": "",
+    "reportUrl": None,
+    "result": None,
+}
+for field, value in expected.items():
+    if report.get(field) != value:
+        raise SystemExit(f"Unexpected report {field}: expected {value!r}, got {report.get(field)!r}")
+if not isinstance(report.get("receivedAt"), str) or not report["receivedAt"]:
+    raise SystemExit(f"Unexpected report receivedAt: {report.get('receivedAt')!r}")
+PYTHON
+curl -fsS --max-time 30 "$base_url/api/coverage/reports/$name.xml" -o "$tmp_dir/download.xml"
 cmp "$fixture" "$tmp_dir/download.xml"
-echo "Dispatcher image $image stored and returned the original XML for $run_id"
+echo "Dispatcher image $image stored and returned the original XML for $name"

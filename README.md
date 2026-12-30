@@ -1,6 +1,6 @@
 # DotNet-Devops-Infra
 
-[Sidecar](src/Coverage.Sidecar/README.md) 在业务容器中采集 Cobertura XML。[Dispatcher](src/Coverage.Dispatcher/README.md) 保存快照，按需求、服务、环境和 Git 变更生成增量覆盖率报告。
+[Sidecar](src/Coverage.Sidecar/README.md) 在业务容器中采集 Cobertura XML。[Dispatcher](src/Coverage.Dispatcher/README.md) 以 `serviceUk~env~issueKey` 唯一标识最新快照，在存储根目录保存 `{name}.xml`、`{name}.json`，比较后生成 `{name}.html`。重复上传同一组三字段会替换旧快照并清除旧结果；升级后旧 `runs/` 与历史索引不会迁移，必须重新上传快照。
 
 ## GitHub Actions
 

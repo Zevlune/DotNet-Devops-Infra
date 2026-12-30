@@ -10,7 +10,7 @@ public static class DispatcherJson
     };
 }
 
-public static class RunStatuses
+public static class ReportStatuses
 {
     public const string Received = "received";
     public const string Comparing = "comparing";
@@ -19,7 +19,7 @@ public static class RunStatuses
     public const string Failed = "failed";
 }
 
-public sealed record IngestResponse(string RunId, string Status);
+public sealed record IngestResponse(string FileName, string Status);
 
 public sealed class CompareRequest
 {
@@ -37,69 +37,33 @@ public sealed class CompareRequest
     public string? RepositoryToken { get; init; }
 }
 
-public sealed record RunMetadata
+public sealed record ReportResponse
 {
-    public int? PullRequestNumber { get; init; }
-    public string RunId { get; init; } = "";
-    public DateTimeOffset ReceivedAt { get; init; }
-    public string ServiceUk { get; init; } = "";
-    public string ReportType { get; init; } = "";
-    public string Env { get; init; } = "";
-    public string InstanceId { get; init; } = "";
     public string FileName { get; init; } = "";
-    public string Source { get; init; } = "";
-    public string Target { get; init; } = "";
-    public string Provider { get; init; } = "";
-    public string Repository { get; init; } = "";
+    public string Status { get; init; } = ReportStatuses.Received;
+    public string ServiceUk { get; init; } = "";
+    public string Env { get; init; } = "";
     public string IssueKey { get; init; } = "";
     public string BuildSha { get; init; } = "";
-    public string RepositorySubdirectory { get; init; } = "";
-    public string PathPrefix { get; init; } = "";
+    public DateTimeOffset ReceivedAt { get; init; }
+    public string? ReportUrl { get; init; }
+    public CoverageComparisonResult? Result { get; init; }
 }
-
-public sealed record RunState(string RunId, string Status, DateTimeOffset UpdatedAt);
-
-public sealed record RunQueryResponse(
-    string RunId,
-    string Status,
-    DateTimeOffset ReceivedAt,
-    DateTimeOffset UpdatedAt,
-    string ServiceUk,
-    string ReportType,
-    string Env,
-    string InstanceId,
-    string FileName,
-    string Source,
-    string Target,
-    string Provider,
-    string Repository,
-    string IssueKey,
-    string BuildSha,
-    string PathPrefix,
-    string RepositorySubdirectory,
-    int? PullRequestNumber,
-    string? ReportUrl,
-    CoverageComparisonResult? Result);
 
 public sealed record UncoveredLine(string File, int Line, long Hits);
 
 public sealed record CoverageComparisonResult
 {
-    public string ServiceUk { get; init; } = "";
-    public string Env { get; init; } = "";
     public int? PullRequestNumber { get; init; }
     public GitPullRequest? PullRequest { get; init; }
     public double? ObservedCoverageRate { get; init; }
-    public string RunId { get; init; } = "";
-    public string Status { get; init; } = RunStatuses.Undetermined;
+    public string Status { get; init; } = ReportStatuses.Undetermined;
     public bool Trusted { get; init; }
     public bool BuildProvenanceVerified { get; init; }
     public string Source { get; init; } = "";
     public string Target { get; init; } = "";
     public string Provider { get; init; } = "";
     public string Repository { get; init; } = "";
-    public string IssueKey { get; init; } = "";
-    public string? BuildSha { get; init; }
     public string? SourceSha { get; init; }
     public string? TargetSha { get; init; }
     public string? BaselineSha { get; init; }
@@ -121,4 +85,5 @@ public sealed class IngestValidationException(string message) : Exception(messag
 
 public sealed class IngestTooLargeException(string message) : Exception(message);
 
-public sealed class RunComparisonConflictException() : Exception("A comparison is already running for this run.");
+public sealed class RunComparisonConflictException()
+    : Exception("An upload or comparison is already running for this report.");

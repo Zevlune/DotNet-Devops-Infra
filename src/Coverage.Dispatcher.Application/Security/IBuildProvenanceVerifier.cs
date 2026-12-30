@@ -1,7 +1,7 @@
 namespace Coverage.Dispatcher.Application;
 
 public sealed record BuildProvenanceContext(
-    string RunId,
+    string FileName,
     string BuildSha,
     string SourceSha,
     string Provider,

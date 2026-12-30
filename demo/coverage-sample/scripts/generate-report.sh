@@ -41,4 +41,4 @@ docker compose exec -T "${service_name}" \
     "${session_id}"
 
 echo "Cobertura snapshot generated at: ${demo_dir}/coverage/coverage.snapshot.cobertura.xml"
-echo "Configure COVERAGE_UPLOAD_URL and call the sidecar endpoint to upload it to Coverage.Dispatcher."
+echo "Call POST /coverage with a full uploadUrl to upload it to Coverage.Dispatcher."
